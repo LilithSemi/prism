@@ -37,8 +37,12 @@
             .hash = "gbm-0.1.0-B1lS4nmjAAC2cKiFkn8Jiyxv5yyLOu-9HAEUfJb9GPk0",
         },
         .nvidia = .{
-            .url = "git+https://git.lilithsemi.com/LilithSemi/nvidia.zig#c8cb9f94fd8a3ce2b1added981bc1aff33be4f64",
-            .hash = "nvidia-0.1.0-nX_09_EODACTjQ0rgOrWL9kkUs2WJhusYQOo4DaJc-N7",
+            .url = "git+https://git.lilithsemi.com/LilithSemi/nvidia.zig#2a25361565fd6d36dec064f10b9afe1a39c8c1dd",
+            .hash = "nvidia-0.1.0-nX_0924XDAAbEEuir_b10GYboLp_epXAeXWo4fl8H6b0",
+        },
+        .darwin = .{
+            .url = "git+https://git.lilithsemi.com/LilithSemi/darwin.zig#f5f0424ac18a8b65bc64581226ea5968d8c1783c",
+            .hash = "darwin-0.1.0-HUb5hhEuAwDQS_1C6iBQ8YZpqQeh-UtWt3Fpja1KYqcV",
         },
         .vulkan_zig = .{
             .url = "git+https://github.com/Snektron/vulkan-zig?ref=zig-0.17-compat#1fa628fd49d89468241c2cab14bad41a312e79fc",

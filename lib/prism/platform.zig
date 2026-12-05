@@ -41,5 +41,5 @@ pub const virtio_gpu = if (virtio_gpu_enabled) @import("platform/virtio_gpu.zig"
 // path themselves.
 pub const internal = struct {
     pub const headless = @import("platform/headless.zig");
-    pub const gbm = if (builtin.target.os.tag == .linux) @import("platform/gbm.zig") else struct {};
+    pub const gbm = @import("platform/gbm.zig");
 };

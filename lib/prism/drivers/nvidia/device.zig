@@ -1,10 +1,22 @@
 const std = @import("std");
+const builtin = @import("builtin");
+
 const gpumem = @import("gpumem.zig");
 const nvidia = @import("nvidia");
+const darwin = @import("darwin");
+
 const hal = @import("../../hal.zig");
 const Resource = @import("resource.zig").Resource;
 const ShaderModule = @import("shader.zig").ShaderModule;
 const Pipeline = @import("pipeline.zig").Pipeline;
+
+/// Export fds are dma-bufs. Brackish passes them through as real host fds, so a
+/// Darwin guest closes them with the raw syscall.
+const system = switch (builtin.os.tag) {
+    .linux => std.os.linux,
+    .macos => darwin.sys,
+    else => @compileError("nvidia export fds need Linux or macOS"),
+};
 
 /// Map an RM (subproject/nvidia) error onto the Prism-wide error set.
 pub fn nverr(e: anyerror) hal.Error {
@@ -498,7 +510,7 @@ pub const Device = struct {
         // Free export resources (exportResource caches). Close the dma-buf fd first
         // so the kernel can release the GEM reference, then free the backing buffer.
         if (r.export_fd) |fd| {
-            _ = std.os.linux.close(fd);
+            _ = system.close(fd);
             r.export_fd = null;
         }
         if (r.export_buf) |b| {
@@ -1033,7 +1045,7 @@ pub const Device = struct {
         // invalidated (the backing pages move) and the old buffer freed.
         if (r.export_buf == null or r.export_buf.?.bytes.len < need) {
             if (r.export_fd) |fd| {
-                _ = std.os.linux.close(fd);
+                _ = system.close(fd);
                 r.export_fd = null;
             }
             if (r.export_buf) |b| self.freeGpu(b);

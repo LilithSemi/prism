@@ -5,6 +5,7 @@
 //! GLenum=u32, GLbitfield=u32, GLclampf=f32, GLint=i32, GLsizei=i32, GLubyte=u8.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const prism = @import("prism");
 const state = @import("state.zig");
 
@@ -6075,7 +6076,7 @@ pub fn compileShader(shader: GLuint) void {
     };
     // DIAG (PRISM_DUMP_SPV): write each compiled shader's SPIR-V to /tmp/prism_spv so it can be
     // fed to the sass_disasm tool (the perf-hunt oracle for the complex-fragment-shader cliff).
-    if (getenv("PRISM_DUMP_SPV") != null) {
+    if (builtin.os.tag == .linux and getenv("PRISM_DUMP_SPV") != null) {
         const linux = std.os.linux;
         _ = linux.mkdir("/tmp/prism_spv", 0o755);
         var namebuf: [64]u8 = undefined;

@@ -121,6 +121,7 @@ pub fn build(b: *std.Build) void {
     }
 
     const nvidia_dep = b.dependency("nvidia", .{ .target = target, .optimize = optimize });
+    const darwin_dep = b.dependency("darwin", .{ .target = target, .optimize = optimize });
     const asahi_dep = b.dependency("asahi", .{ .target = target, .optimize = optimize });
     const mali_dep = b.dependency("mali", .{ .target = target, .optimize = optimize });
     const vulcan_dep = b.dependency("vulcan", .{ .target = target, .optimize = optimize });
@@ -139,6 +140,7 @@ pub fn build(b: *std.Build) void {
     prism_imports.appendSlice(b.allocator, &.{
         .{ .name = "build-options", .module = options.createModule() },
         .{ .name = "nvidia", .module = nvidia_dep.module("nvidia") },
+        .{ .name = "darwin", .module = darwin_dep.module("darwin") },
         .{ .name = "asahi", .module = asahi_dep.module("asahi") },
         .{ .name = "mali", .module = mali_dep.module("mali") },
         .{ .name = "drm", .module = drm_dep.module("drm") },
@@ -189,14 +191,16 @@ pub fn build(b: *std.Build) void {
     prism_tests.addPassthruArgs();
     test_step.dependOn(&prism_tests.step);
 
+    const darwin_host = target.result.os.tag == .macos;
+    const guest_libdir = "/usr/lib";
     const build_glx = linux_host and enable_x11;
-    const build_egl = linux_host and (enable_headless or enable_gbm or enable_wayland or enable_x11);
-    const build_vk = linux_host and (enable_headless or enable_wayland or enable_x11);
+    const build_egl = (linux_host and (enable_headless or enable_gbm or enable_wayland or enable_x11)) or (darwin_host and enable_headless);
+    const build_vk = (linux_host and (enable_headless or enable_wayland or enable_x11)) or (darwin_host and enable_headless);
 
     // Frontends are selected by the capabilities they expose. Wayland is an
     // optional WSI module, not a prerequisite for headless/GBM/X11 EGL or for
     // the Vulkan ICD itself.
-    if (linux_host) {
+    if (linux_host or darwin_host) {
         const Frontend = struct { name: []const u8, root: []const u8, enabled: bool, uses_wayland: bool };
         for ([_]Frontend{
             // GLX embeds the EGL state implementation. When Wayland is enabled
@@ -230,13 +234,16 @@ pub fn build(b: *std.Build) void {
             }
             if (std.mem.eql(u8, fe.name, "GLX_prism"))
                 fmod.linkSystemLibrary("x11", .{ .use_pkg_config = .force });
-            b.installArtifact(b.addLibrary(.{
+            const frontend_lib = b.addLibrary(.{
                 .name = fe.name,
                 .root_module = fmod,
                 .linkage = .dynamic,
                 // GLVND loads GLX vendors by the ABI soname libGLX_<vendor>.so.0.
                 .version = if (std.mem.eql(u8, fe.name, "GLX_prism")) .{ .major = 0, .minor = 0, .patch = 0 } else null,
-            }));
+            });
+            // PureDarwin resolves a dylib by its recorded install name, and Mesa keeps its dylibs in /usr/lib.
+            if (darwin_host) frontend_lib.install_name = b.fmt("{s}/lib{s}.dylib", .{ guest_libdir, fe.name });
+            b.installArtifact(frontend_lib);
             // EGL's oracle suite exercises its surfaceless platform extensively.
             // The library still compiles for a Wayland-only configuration, but
             // those tests are not applicable when headless was not selected.
@@ -283,19 +290,21 @@ pub fn build(b: *std.Build) void {
     }
 
     // Render loader/vendor JSON only for frontends that exist in this build.
-    if (linux_host) {
+    if (linux_host or darwin_host) {
         const Manifest = struct { source: []const u8, dest: []const u8, enabled: bool };
         for ([_]Manifest{
             .{ .source = "data/vulkan/icd.d/prism.json.in", .dest = "share/vulkan/icd.d/prism.json", .enabled = build_vk },
-            .{ .source = "data/glvnd/egl_vendor.d/50_prism.json.in", .dest = "share/glvnd/egl_vendor.d/50_prism.json", .enabled = build_egl },
+            .{ .source = "data/glvnd/egl_vendor.d/50_prism.json.in", .dest = "share/glvnd/egl_vendor.d/50_prism.json", .enabled = build_egl and linux_host },
         }) |manifest| {
             if (!manifest.enabled) continue;
-            const render = b.addSystemCommand(&.{"sed"});
-            render.addDirectoryArg2(.{ .relative = .{ .base = .install_lib } }, .{
+            const render = b.addSystemCommand(&.{ "sed", "-e" });
+            if (darwin_host) render.addArg("s|@LIBDIR@|" ++ guest_libdir ++ "|g") else render.addDirectoryArg2(.{ .relative = .{ .base = .install_lib } }, .{
                 .prefix = "s|@LIBDIR@|",
                 .suffix = "|g",
                 .make_absolute = true,
             });
+            // PureDarwin loads dylibs; the manifest templates name the ELF suffix.
+            if (darwin_host) render.addArgs(&.{ "-e", "s|\\.so\"|.dylib\"|" });
             render.addFileArg(b.path(manifest.source));
             const out = render.captureStdOut(.{ .basename = std.fs.path.basename(manifest.dest) });
             b.getInstallStep().dependOn(&b.addInstallFile(out, manifest.dest).step);

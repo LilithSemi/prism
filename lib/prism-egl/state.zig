@@ -1362,6 +1362,7 @@ fn swapWaylandWindow(ctx: *Context, surface: *Surface) prism.Error!void {
 var dump_frame: u64 = 0;
 var dump_written: u32 = 0;
 fn dumpFrame(xrgb: []const u8, w: u32, h: u32) void {
+    if (comptime builtin.os.tag != .linux) return;
     dump_frame += 1;
     if ((dump_frame % 4 != 0 and dump_frame > 2) or dump_written >= 80) return;
     const linux = std.os.linux;

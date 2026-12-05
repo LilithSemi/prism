@@ -3,6 +3,7 @@
 //! fills the __EGLapiImports table that libEGL.so reads from __egl_Main.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const prism = @import("prism");
 const egl = @import("egl.zig");
 const state = @import("state.zig");
@@ -53,7 +54,9 @@ fn debugEnabled() bool {
 }
 
 /// True if env var `name` is set (any value), read libc-free from /proc/self/environ.
+/// Other targets have no such file, so debug switches read as unset there.
 fn envPresent(name: []const u8) bool {
+    if (comptime builtin.os.tag != .linux) return false;
     const linux = std.os.linux;
     const fd: i32 = blk: {
         const rc = linux.open("/proc/self/environ", .{ .ACCMODE = .RDONLY }, 0);
