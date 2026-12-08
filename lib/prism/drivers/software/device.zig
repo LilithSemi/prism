@@ -183,7 +183,7 @@ pub const Device = struct {
         p.* = .{
             .vertex = @ptrCast(@alignCast(desc.vertex)),
             .fragment = @ptrCast(@alignCast(desc.fragment)),
-            .layout = .{ .stride = desc.vertex_layout.stride, .attributes = owned_attrs },
+            .layout = .{ .stride = desc.vertex_layout.stride, .instance_stride = desc.vertex_layout.instance_stride, .attributes = owned_attrs },
             .owns_attributes = true,
             .color_format = desc.color_format,
             .depth = desc.depth,

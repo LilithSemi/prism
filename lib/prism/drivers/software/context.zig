@@ -7,6 +7,33 @@ const spirv_jit = @import("spirv_jit.zig");
 const sampler = @import("sampler.zig");
 const GfxOut = spirv_jit.GfxOut;
 
+const IndexedDraw = struct { buffer: *Resource, ty: hal.IndexType, first_index: u32, vertex_offset: i32 };
+
+/// The buffers a draw fetches vertices from. With `index` set, stream position `n` is element
+/// `n` of the index buffer plus the vertex offset, otherwise the position is the vertex number.
+const VertexStream = struct {
+    vb: ?*Resource,
+    ib: ?*Resource = null,
+    index: ?IndexedDraw = null,
+
+    fn vertexAt(self: VertexStream, pos: u32) ?u32 {
+        const ix = self.index orelse return pos;
+        const size: usize = switch (ix.ty) {
+            .u16 => 2,
+            .u32 => 4,
+        };
+        const at = (@as(usize, ix.first_index) + pos) * size;
+        if (at + size > ix.buffer.bytes.len) return null;
+        const raw: i64 = switch (ix.ty) {
+            .u16 => std.mem.readInt(u16, ix.buffer.bytes[at..][0..2], .little),
+            .u32 => std.mem.readInt(u32, ix.buffer.bytes[at..][0..4], .little),
+        };
+        const v = raw + ix.vertex_offset;
+        if (v < 0 or v > std.math.maxInt(u32)) return null;
+        return @intCast(v);
+    }
+};
+
 const Command = union(enum) {
     set_render_target: *Resource,
     set_color_target: struct { index: u32, resource: *Resource }, // MRT color target (index 1+)
@@ -15,13 +42,14 @@ const Command = union(enum) {
     clear: hal.Color,
     bind_pipeline: *Pipeline,
     bind_vertex_buffer: *Resource,
+    bind_instance_buffer: *Resource,
     // A record-time snapshot of the UBO bytes (not a live pointer): the GL layer reuses one UBO
     // Resource per program/stage and overwrites it before the next draw, so with deferred/batched
     // submits a live pointer would let a later draw retroactively change this draw's uniforms. Freed
     // by freeSnapshots (reset/deinit). Mirrors the nvidia driver's UBO snapshot.
     bind_uniform_buffer: struct { binding: u32, snapshot: []const u8 },
     bind_texture: hal.TextureBinding,
-    draw: struct { vertex_count: u32, first_vertex: u32, instance_count: u32 = 1, first_instance: u32 = 0 },
+    draw: struct { vertex_count: u32, first_vertex: u32, instance_count: u32 = 1, first_instance: u32 = 0, index: ?IndexedDraw = null },
     resolve: struct { src: *Resource, dst: *Resource, width: u32, height: u32, format: hal.Format, samples: u8 },
     set_scissor: ?hal.ScissorRect,
     set_viewport: ?hal.Viewport,
@@ -80,6 +108,20 @@ pub const CommandBuffer = struct {
         const self: *CommandBuffer = @ptrCast(@alignCast(ptr));
         self.cmds.append(self.gpa, .{ .draw = .{ .vertex_count = vertex_count, .first_vertex = first_vertex, .instance_count = instance_count, .first_instance = first_instance } }) catch return error.OutOfMemory;
     }
+    fn bindInstanceBuffer(ptr: *anyopaque, buffer: *hal.Resource) hal.Error!void {
+        const self: *CommandBuffer = @ptrCast(@alignCast(ptr));
+        self.cmds.append(self.gpa, .{ .bind_instance_buffer = @ptrCast(@alignCast(buffer)) }) catch return error.OutOfMemory;
+    }
+    fn drawIndexed(ptr: *anyopaque, index_buffer: *hal.Resource, index_type: hal.IndexType, index_count: u32, first_index: u32, vertex_offset: i32, instance_count: u32, first_instance: u32) hal.Error!void {
+        const self: *CommandBuffer = @ptrCast(@alignCast(ptr));
+        self.cmds.append(self.gpa, .{ .draw = .{
+            .vertex_count = index_count,
+            .first_vertex = 0,
+            .instance_count = instance_count,
+            .first_instance = first_instance,
+            .index = .{ .buffer = @ptrCast(@alignCast(index_buffer)), .ty = index_type, .first_index = first_index, .vertex_offset = vertex_offset },
+        } }) catch return error.OutOfMemory;
+    }
     fn resolve(ptr: *anyopaque, src: *hal.Resource, dst: *hal.Resource, width: u32, height: u32, format: hal.Format, samples: u8) hal.Error!void {
         const self: *CommandBuffer = @ptrCast(@alignCast(ptr));
         self.cmds.append(self.gpa, .{ .resolve = .{
@@ -131,6 +173,8 @@ pub const CommandBuffer = struct {
         .bindTexture = &bindTexture,
         .draw = &draw,
         .drawInstanced = &drawInstanced,
+        .bindInstanceBuffer = &bindInstanceBuffer,
+        .drawIndexed = &drawIndexed,
         .resolve = &resolve,
         .setScissor = &setScissor,
         .setViewport = &setViewport,
@@ -146,10 +190,10 @@ fn readF32(bytes: []const u8, off: usize) f32 {
 /// Gather a vertex's scalar VS inputs from the bound vertex buffer. Attributes are sorted
 /// by ascending location to match the VS lowering's scalarized Input order. Returns the
 /// scalar count written, or null if any read is out of bounds.
-fn gatherVsInputs(p: *const Pipeline, vb: *const Resource, vertex_index: u32, out: []f32) ?usize {
+fn gatherVsInputs(p: *const Pipeline, vb: ?*const Resource, ib: ?*const Resource, vertex_index: u32, instance_index: u32, out: []f32) ?usize {
     const attrs = p.layout.attributes;
-    const stride = @as(usize, p.layout.stride);
-    const base = @as(usize, vertex_index) * stride;
+    const vbase = @as(usize, vertex_index) * @as(usize, p.layout.stride);
+    const ibase = @as(usize, instance_index) * @as(usize, p.layout.instance_stride);
 
     // Attribute indices sorted by ascending location (small N: selection sort).
     var order: [raster.MAX_VS_INPUTS]usize = undefined;
@@ -169,13 +213,14 @@ fn gatherVsInputs(p: *const Pipeline, vb: *const Resource, vertex_index: u32, ou
     for (order[0..na]) |ai| {
         const attr = attrs[ai];
         const comps = attr.format.componentCount();
-        const off = base + @as(usize, attr.offset);
+        const src = (if (attr.rate == .instance) ib else vb) orelse return null;
+        const off = (if (attr.rate == .instance) ibase else vbase) + @as(usize, attr.offset);
         var c: u32 = 0;
         while (c < comps) : (c += 1) {
             if (n >= out.len) return n;
             const fo = off + @as(usize, c) * 4;
-            if (fo + 4 > vb.bytes.len) return null;
-            out[n] = readF32(vb.bytes, fo);
+            if (fo + 4 > src.bytes.len) return null;
+            out[n] = readF32(src.bytes, fo);
             n += 1;
         }
     }
@@ -186,14 +231,14 @@ fn gatherVsInputs(p: *const Pipeline, vb: *const Resource, vertex_index: u32, ou
 /// window-space screen position [x, y] and NDC z (clamped to [0,1] for the Vulkan depth
 /// range), or null if the VS could not run (missing vertex buffer). Shared by the triangle,
 /// line, and point paths so they transform vertices identically.
-fn runVsVertex(t: *Resource, p: *Pipeline, prog: *const @import("pipeline.zig").ShaderProgram, vb: ?*Resource, pulling: bool, vertex_index: u32, instance_index: u32, vs_bufs: []const ?[*]const u8, vout: *[GfxOut.vertex_len]f32, viewport: ?hal.Viewport) ?[3]f32 {
+fn runVsVertex(t: *Resource, p: *Pipeline, prog: *const @import("pipeline.zig").ShaderProgram, vs: VertexStream, pulling: bool, vertex_index: u32, instance_index: u32, vs_bufs: []const ?[*]const u8, vout: *[GfxOut.vertex_len]f32, viewport: ?hal.Viewport) ?[3]f32 {
     @memset(vout, 0);
     if (pulling) {
         const indices = [_]i32{ @intCast(vertex_index), @intCast(instance_index) };
         spirv_jit.runGraphicsPulling(&prog.vs, prog.vs_index_count, prog.vs_buffers, indices[0..prog.vs_index_count], vs_bufs[0..prog.vs_buffers], vout) catch return null;
     } else {
         var inputs: [raster.MAX_VS_INPUTS]f32 = @splat(0);
-        _ = gatherVsInputs(p, vb.?, vertex_index, &inputs) orelse return null;
+        _ = gatherVsInputs(p, vs.vb, vs.ib, vertex_index, instance_index, &inputs) orelse return null;
         if (prog.vs_inputs > inputs.len) return null;
         spirv_jit.runGraphics(&prog.vs, prog.vs_inputs, prog.vs_buffers, &inputs, vs_bufs[0..prog.vs_buffers], vout) catch return null;
     }
@@ -275,7 +320,7 @@ pub fn captureTransformFeedback(cap: hal.TransformFeedbackCapture) hal.Error!usi
         } else {
             const vbb = vb orelse return error.InvalidArgument;
             var inputs: [raster.MAX_VS_INPUTS]f32 = @splat(0);
-            _ = gatherVsInputs(p, vbb, cap.first_vertex + v, &inputs) orelse return error.InvalidArgument;
+            _ = gatherVsInputs(p, vbb, null, cap.first_vertex + v, 0, &inputs) orelse return error.InvalidArgument;
             if (prog.vs_inputs > inputs.len) return error.InvalidArgument;
             spirv_jit.runGraphics(&prog.vs, prog.vs_inputs, prog.vs_buffers, &inputs, vs_bufs[0..prog.vs_buffers], &vout) catch return error.InvalidArgument;
         }
@@ -354,13 +399,13 @@ fn buildVsBufs(prog: *const @import("pipeline.zig").ShaderProgram, ubos: []const
     }
 }
 
-fn drawShaded(t: *Resource, p: *Pipeline, vb: ?*Resource, first_vertex: u32, instance_index: u32, ubos: []const ?[*]const u8, depth_res: ?*Resource, stencil_res: ?*Resource, tex: ?*const sampler.TexDesc, scissor: ?hal.ScissorRect, viewport: ?hal.Viewport, extra_targets: []const raster.ColorTarget) void {
+fn drawShaded(t: *Resource, p: *Pipeline, vs: VertexStream, first_vertex: u32, instance_index: u32, ubos: []const ?[*]const u8, depth_res: ?*Resource, stencil_res: ?*Resource, tex: ?*const sampler.TexDesc, scissor: ?hal.ScissorRect, viewport: ?hal.Viewport, extra_targets: []const raster.ColorTarget) void {
     const prog = &(p.program.?);
     if (t.width == 0 or t.height == 0) return;
     // A vertex-pulling VS (gl_VertexIndex, zero vertex attributes) needs no vertex buffer.
     // An attribute-fed VS does. Bail safely if the required buffer is absent.
     const pulling = prog.vs_index_count > 0;
-    if (!pulling and vb == null) return;
+    if (!pulling and vs.vb == null) return;
 
     // `ubos` is binding-indexed (the draw fills ubos[binding]). The FS reads it by binding in
     // rasterShadedFmt. The VS receives its buffers in entry-param order, so remap each VS buffer
@@ -381,7 +426,7 @@ fn drawShaded(t: *Resource, p: *Pipeline, vb: ?*Resource, first_vertex: u32, ins
     var i: u32 = 0;
     while (i < 3) : (i += 1) {
         // Vertex-pulling: gl_VertexIndex = first_vertex + i. gl_InstanceIndex = instance_index.
-        const sv = runVsVertex(t, p, prog, vb, pulling, first_vertex + i, instance_index, vs_bufs[0..prog.vs_buffers], &vouts[i], viewport) orelse return;
+        const sv = runVsVertex(t, p, prog, vs, pulling, vs.vertexAt(first_vertex + i) orelse return, instance_index, vs_bufs[0..prog.vs_buffers], &vouts[i], viewport) orelse return;
         screen[i] = .{ sv[0], sv[1] };
         screen_z[i] = sv[2];
     }
@@ -476,11 +521,11 @@ fn drawShaded(t: *Resource, p: *Pipeline, vb: ?*Resource, first_vertex: u32, ins
 /// along the line exactly. Depth + scissor apply. No back-face cull (a line has no winding).
 /// Axis-aligned lines rasterize exactly. A thin diagonal line may stipple (the quad-expansion
 /// tradeoff). The nvidia driver uses the hardware line rasterizer, which is exact.
-fn drawLinePoint(t: *Resource, p: *Pipeline, vb: ?*Resource, first_vertex: u32, vert_count: u32, instance_index: u32, ubos: []const ?[*]const u8, depth_res: ?*Resource, tex: ?*const sampler.TexDesc, scissor: ?hal.ScissorRect, viewport: ?hal.Viewport, width: f32) void {
+fn drawLinePoint(t: *Resource, p: *Pipeline, vs: VertexStream, first_vertex: u32, vert_count: u32, instance_index: u32, ubos: []const ?[*]const u8, depth_res: ?*Resource, tex: ?*const sampler.TexDesc, scissor: ?hal.ScissorRect, viewport: ?hal.Viewport, width: f32) void {
     const prog = &(p.program.?);
     if (t.width == 0 or t.height == 0) return;
     const pulling = prog.vs_index_count > 0;
-    if (!pulling and vb == null) return;
+    if (!pulling and vs.vb == null) return;
 
     var ubo_ptrs: [spirv_jit.GfxBuffers.max]?[*]const u8 = @splat(null);
     {
@@ -509,7 +554,7 @@ fn drawLinePoint(t: *Resource, p: *Pipeline, vb: ?*Resource, first_vertex: u32, 
     var ez: [2]f32 = undefined;
     var vi: u32 = 0;
     while (vi < vert_count) : (vi += 1) {
-        const sv = runVsVertex(t, p, prog, vb, pulling, first_vertex + vi, instance_index, vs_bufs[0..prog.vs_buffers], &ev[vi], viewport) orelse return;
+        const sv = runVsVertex(t, p, prog, vs, pulling, vs.vertexAt(first_vertex + vi) orelse return, instance_index, vs_bufs[0..prog.vs_buffers], &ev[vi], viewport) orelse return;
         es[vi] = .{ sv[0], sv[1] };
         ez[vi] = sv[2];
     }
@@ -574,6 +619,7 @@ fn execute(cb: *CommandBuffer) void {
     var stencil_target: ?*Resource = null;
     var pipeline: ?*Pipeline = null;
     var vbuf: ?*Resource = null;
+    var ibuf: ?*Resource = null;
     var ubos: [spirv_jit.GfxBuffers.max]?[*]const u8 = @splat(null);
     var tex: ?sampler.TexDesc = null;
     var scissor: ?hal.ScissorRect = null;
@@ -613,6 +659,7 @@ fn execute(cb: *CommandBuffer) void {
         },
         .bind_pipeline => |p| pipeline = p,
         .bind_vertex_buffer => |b| vbuf = b,
+        .bind_instance_buffer => |b| ibuf = b,
         .bind_uniform_buffer => |u| {
             if (u.binding < ubos.len) ubos[u.binding] = u.snapshot.ptr;
         },
@@ -743,6 +790,7 @@ fn execute(cb: *CommandBuffer) void {
                 const vpp = p.topology.vertsPerPrimitive();
                 if (d.vertex_count < vpp) continue;
                 const prim_count = d.vertex_count / vpp;
+                const vstream = VertexStream{ .vb = vbuf, .ib = ibuf, .index = d.index };
                 // Instanced: run the whole primitive list once per instance, feeding the VS
                 // gl_InstanceIndex = first_instance + inst. A non-instanced draw is 1 instance.
                 const ninst = @max(d.instance_count, 1);
@@ -753,15 +801,15 @@ fn execute(cb: *CommandBuffer) void {
                     while (pr < prim_count) : (pr += 1) {
                         const fv = d.first_vertex + pr * vpp;
                         switch (p.topology) {
-                            .triangle_list => drawShaded(t, p, vbuf, fv, iidx, &ubos, depth_target, stencil_target, tex_ptr, scissor, viewport, extra_targets),
-                            .line_list => drawLinePoint(t, p, vbuf, fv, 2, iidx, &ubos, depth_target, tex_ptr, scissor, viewport, p.line_width),
-                            .point_list => drawLinePoint(t, p, vbuf, fv, 1, iidx, &ubos, depth_target, tex_ptr, scissor, viewport, p.line_width),
+                            .triangle_list => drawShaded(t, p, vstream, fv, iidx, &ubos, depth_target, stencil_target, tex_ptr, scissor, viewport, extra_targets),
+                            .line_list => drawLinePoint(t, p, vstream, fv, 2, iidx, &ubos, depth_target, tex_ptr, scissor, viewport, p.line_width),
+                            .point_list => drawLinePoint(t, p, vstream, fv, 1, iidx, &ubos, depth_target, tex_ptr, scissor, viewport, p.line_width),
                         }
                     }
                 }
                 continue;
             }
-            if (d.vertex_count < 3) continue;
+            if (d.vertex_count < 3 or d.index != null) continue;
             const vb = vbuf orelse continue;
             const vir = p.vertex.vertex orelse continue;
             const stride = @as(usize, p.layout.stride);
@@ -2725,4 +2773,169 @@ test "push constant + UBO: an FS reads BOTH (param order = UBO binding 0, push-c
     try std.testing.expectApproxEqAbs(@as(f32, 26), @as(f32, @floatFromInt(tpix[ci + 0])), 2); // 0.1 (tint) -> red
     try std.testing.expectApproxEqAbs(@as(f32, 102), @as(f32, @floatFromInt(tpix[ci + 1])), 2); // 0.4 (base)
     try std.testing.expectApproxEqAbs(@as(f32, 153), @as(f32, @floatFromInt(tpix[ci + 2])), 2); // 0.6 (base)
+}
+
+fn putF32s(buf: []u8, vals: []const f32) void {
+    for (vals, 0..) |v, i| @memcpy(buf[i * 4 ..][0..4], &std.mem.toBytes(v));
+}
+
+test "drawIndexed: u16 and u32 indices with a vertex offset draw an indexed quad" {
+    const glsl = @import("../../glsl.zig");
+    const Device = @import("device.zig").Device;
+    const gpa = std.testing.allocator;
+    const W = 32;
+    const H = 32;
+
+    const vs_bytes = try glsl.compileForStage(gpa,
+        \\attribute vec2 position;
+        \\attribute vec3 color;
+        \\varying vec3 vColor;
+        \\void main() { gl_Position = vec4(position, 0.0, 1.0); vColor = color; }
+    , .vertex);
+    defer gpa.free(vs_bytes);
+    const fs_bytes = try glsl.compileForStage(gpa,
+        \\precision mediump float;
+        \\varying vec3 vColor;
+        \\void main() { gl_FragColor = vec4(vColor, 1.0); }
+    , .fragment);
+    defer gpa.free(fs_bytes);
+    const dev = try Device.create(gpa, std.testing.io);
+    defer dev.deinit();
+    const vs = try dev.createShaderModule(.{ .stage = .vertex, .code = vs_bytes });
+    defer dev.destroyShaderModule(vs);
+    const fs = try dev.createShaderModule(.{ .stage = .fragment, .code = fs_bytes });
+    defer dev.destroyShaderModule(fs);
+
+    const attrs = [_]hal.VertexAttribute{
+        .{ .location = 0, .format = .r32g32_float, .offset = 0 },
+        .{ .location = 1, .format = .r32g32b32_float, .offset = 8 },
+    };
+    const pipe = try dev.createPipeline(.{
+        .vertex = vs,
+        .fragment = fs,
+        .vertex_layout = .{ .stride = 20, .attributes = &attrs },
+        .color_format = .rgba8_unorm,
+    });
+    defer dev.destroyPipeline(pipe);
+
+    // Two unused vertices (blue) first, then the four quad corners (green).
+    const vb = try dev.createResource(.{ .buffer = .{ .size = 6 * 20 } });
+    defer dev.destroyResource(vb);
+    putF32s(try dev.mapResource(vb), &.{
+        0,  0,  0, 0, 1,
+        0,  0,  0, 0, 1,
+        -1, -1, 0, 1, 0,
+        1,  -1, 0, 1, 0,
+        1,  1,  0, 1, 0,
+        -1, 1,  0, 1, 0,
+    });
+    const ib16 = try dev.createResource(.{ .buffer = .{ .size = 12, .usage = .{ .index = true } } });
+    defer dev.destroyResource(ib16);
+    @memcpy((try dev.mapResource(ib16))[0..12], &std.mem.toBytes([6]u16{ 0, 1, 2, 0, 2, 3 }));
+    const ib32 = try dev.createResource(.{ .buffer = .{ .size = 24, .usage = .{ .index = true } } });
+    defer dev.destroyResource(ib32);
+    @memcpy((try dev.mapResource(ib32))[0..24], &std.mem.toBytes([6]u32{ 0, 1, 2, 0, 2, 3 }));
+
+    const target = try dev.createResource(.{ .image = .{ .width = W, .height = H, .format = .rgba8_unorm } });
+    defer dev.destroyResource(target);
+    const ctx = try dev.createContext();
+    defer ctx.deinit();
+    const cb = try ctx.beginCommands();
+    defer cb.deinit();
+    try std.testing.expect(cb.supportsIndexedDraw());
+
+    const center = (16 * W + 16) * 4;
+    inline for (.{ .{ ib16, hal.IndexType.u16 }, .{ ib32, hal.IndexType.u32 } }) |c| {
+        try cb.setRenderTarget(target);
+        try cb.clear(.{ .r = 0, .g = 0, .b = 0, .a = 1 });
+        try cb.bindPipeline(pipe);
+        try cb.bindVertexBuffer(vb);
+        try cb.drawIndexed(c[0], c[1], 6, 0, 2, 1, 0);
+        try ctx.submit(cb);
+        const px = try dev.mapResource(target);
+        try std.testing.expect(px[center + 1] > 200 and px[center + 0] < 50 and px[center + 2] < 50);
+        cb.reset();
+    }
+
+    // An index past the end of the buffer draws nothing.
+    try cb.setRenderTarget(target);
+    try cb.clear(.{ .r = 0, .g = 0, .b = 0, .a = 1 });
+    try cb.bindPipeline(pipe);
+    try cb.bindVertexBuffer(vb);
+    try cb.drawIndexed(ib16, .u16, 3, 4, 2, 1, 0);
+    try ctx.submit(cb);
+    const px = try dev.mapResource(target);
+    try std.testing.expect(px[center + 1] < 50);
+}
+
+test "per-instance attributes: each instance reads its own offset and color" {
+    const glsl = @import("../../glsl.zig");
+    const Device = @import("device.zig").Device;
+    const gpa = std.testing.allocator;
+    const W = 64;
+    const H = 64;
+
+    const vs_bytes = try glsl.compileForStage(gpa,
+        \\attribute vec2 position;
+        \\attribute vec2 offset;
+        \\attribute vec3 color;
+        \\varying vec3 vColor;
+        \\void main() { gl_Position = vec4(position + offset, 0.0, 1.0); vColor = color; }
+    , .vertex);
+    defer gpa.free(vs_bytes);
+    const fs_bytes = try glsl.compileForStage(gpa,
+        \\precision mediump float;
+        \\varying vec3 vColor;
+        \\void main() { gl_FragColor = vec4(vColor, 1.0); }
+    , .fragment);
+    defer gpa.free(fs_bytes);
+    const dev = try Device.create(gpa, std.testing.io);
+    defer dev.deinit();
+    const vs = try dev.createShaderModule(.{ .stage = .vertex, .code = vs_bytes });
+    defer dev.destroyShaderModule(vs);
+    const fs = try dev.createShaderModule(.{ .stage = .fragment, .code = fs_bytes });
+    defer dev.destroyShaderModule(fs);
+
+    const attrs = [_]hal.VertexAttribute{
+        .{ .location = 0, .format = .r32g32_float, .offset = 0 },
+        .{ .location = 1, .format = .r32g32_float, .offset = 0, .rate = .instance },
+        .{ .location = 2, .format = .r32g32b32_float, .offset = 8, .rate = .instance },
+    };
+    const pipe = try dev.createPipeline(.{
+        .vertex = vs,
+        .fragment = fs,
+        .vertex_layout = .{ .stride = 8, .attributes = &attrs, .instance_stride = 20 },
+        .color_format = .rgba8_unorm,
+    });
+    defer dev.destroyPipeline(pipe);
+
+    const vb = try dev.createResource(.{ .buffer = .{ .size = 24 } });
+    defer dev.destroyResource(vb);
+    putF32s(try dev.mapResource(vb), &.{ -0.3, -0.3, 0.3, -0.3, 0.0, 0.3 });
+    // Instance 0 sits left and is red, instance 1 sits right and is green.
+    const inst = try dev.createResource(.{ .buffer = .{ .size = 40 } });
+    defer dev.destroyResource(inst);
+    putF32s(try dev.mapResource(inst), &.{ -0.5, 0, 1, 0, 0, 0.5, 0, 0, 1, 0 });
+
+    const target = try dev.createResource(.{ .image = .{ .width = W, .height = H, .format = .rgba8_unorm } });
+    defer dev.destroyResource(target);
+    const ctx = try dev.createContext();
+    defer ctx.deinit();
+    const cb = try ctx.beginCommands();
+    defer cb.deinit();
+    try cb.setRenderTarget(target);
+    try cb.clear(.{ .r = 0, .g = 0, .b = 0, .a = 1 });
+    try cb.bindPipeline(pipe);
+    try cb.bindVertexBuffer(vb);
+    try cb.bindInstanceBuffer(inst);
+    try cb.drawInstanced(3, 2, 0, 0);
+    try ctx.submit(cb);
+
+    const px = try dev.mapResource(target);
+    const left = (32 * W + 16) * 4;
+    const right = (32 * W + 48) * 4;
+    const gap = (32 * W + 32) * 4;
+    try std.testing.expect(px[left + 0] > 200 and px[left + 1] < 50);
+    try std.testing.expect(px[right + 1] > 200 and px[right + 0] < 50);
+    try std.testing.expect(px[gap + 0] < 50 and px[gap + 1] < 50);
 }

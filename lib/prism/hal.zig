@@ -406,16 +406,25 @@ pub const TextureBinding = struct {
 /// constant 0.0 / 1.0. The rest select a sampled source channel.
 pub const Swizzle = enum(u8) { r, g, b, a, zero, one };
 
+/// How often an attribute advances: once per vertex, or once per instance (a divisor of 1).
+pub const StepRate = enum { vertex, instance };
+
 pub const VertexAttribute = struct {
     location: u32,
     format: Format,
     offset: u32,
+    /// An `.instance` attribute reads from the buffer bound with `bindInstanceBuffer`.
+    rate: StepRate = .vertex,
 };
 
 pub const VertexLayout = struct {
     stride: u32,
     attributes: []const VertexAttribute,
+    /// Byte stride of the instance buffer, used by `.instance` attributes only.
+    instance_stride: u32 = 0,
 };
+
+pub const IndexType = enum { u16, u32 };
 
 /// The primitive a draw assembles from its vertex stream. Strips/loops/fans are expanded to
 /// these base lists by the API layer (GLES/Vulkan), so a driver only handles the three lists:
@@ -597,6 +606,13 @@ pub const CommandBuffer = struct {
         /// an instancing path leaves this null and the CommandBuffer wrapper falls back to a
         /// single (instance-0) draw. The software driver loops the draw feeding the index.
         drawInstanced: ?*const fn (ptr: *anyopaque, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32) Error!void = null,
+        /// Bind the buffer that feeds the pipeline's `.instance` attributes. Optional: a driver
+        /// without per-instance attributes leaves this null and the wrapper returns Unsupported.
+        bindInstanceBuffer: ?*const fn (ptr: *anyopaque, buffer: *Resource) Error!void = null,
+        /// Indexed draw: for each of `index_count` indices read from `index_buffer` starting at
+        /// element `first_index`, fetch vertex `index + vertex_offset`, once per instance.
+        /// Optional: a null entry means the caller expands the indices on the CPU.
+        drawIndexed: ?*const fn (ptr: *anyopaque, index_buffer: *Resource, index_type: IndexType, index_count: u32, first_index: u32, vertex_offset: i32, instance_count: u32, first_instance: u32) Error!void = null,
         /// MSAA resolve: box-average the N samples of the multisampled render target
         /// `src` into the single-sample image `dst` (both `width`x`height`, `format`,
         /// `samples` the MSAA count). Issued at EndRenderPass for a pass with a resolve
@@ -653,6 +669,17 @@ pub const CommandBuffer = struct {
         // Fallback for a driver without an instancing path: draw instance 0 only (the VS's
         // gl_InstanceIndex is whatever the non-instanced path supplies, typically 0).
         if (instance_count > 0) return self.vtable.draw(self.ptr, vertex_count, first_vertex);
+    }
+    pub fn bindInstanceBuffer(self: CommandBuffer, buffer: *Resource) Error!void {
+        const f = self.vtable.bindInstanceBuffer orelse return error.Unsupported;
+        return f(self.ptr, buffer);
+    }
+    pub fn supportsIndexedDraw(self: CommandBuffer) bool {
+        return self.vtable.drawIndexed != null;
+    }
+    pub fn drawIndexed(self: CommandBuffer, index_buffer: *Resource, index_type: IndexType, index_count: u32, first_index: u32, vertex_offset: i32, instance_count: u32, first_instance: u32) Error!void {
+        const f = self.vtable.drawIndexed orelse return error.Unsupported;
+        return f(self.ptr, index_buffer, index_type, index_count, first_index, vertex_offset, instance_count, first_instance);
     }
     pub fn resolve(self: CommandBuffer, src: *Resource, dst: *Resource, width: u32, height: u32, format: Format, samples: u8) Error!void {
         if (self.vtable.resolve) |f| return f(self.ptr, src, dst, width, height, format, samples);
