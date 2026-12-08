@@ -100,6 +100,8 @@ pub const Device = struct {
     memory_properties: vk.PhysicalDeviceMemoryProperties,
     command_pool: vk.CommandPool,
     render_pass: vk.RenderPass,
+    depth_clear_pass: vk.RenderPass,
+    depth_load_pass: vk.RenderPass,
     descriptor_layout: vk.DescriptorSetLayout,
     pipeline_layout: vk.PipelineLayout,
     samplers: std.ArrayListUnmanaged(CachedSampler),
@@ -126,7 +128,7 @@ pub const Device = struct {
     };
 
     const Shader = struct { owner: *Device, handle: vk.ShaderModule, stage: hal.ShaderStage };
-    const Pipeline = struct { owner: *Device, handle: vk.Pipeline };
+    const Pipeline = struct { owner: *Device, handle: vk.Pipeline, depth_handle: vk.Pipeline };
     const PresentSurface = struct {
         owner: *Device,
         handle: vk.SurfaceKHR,
@@ -141,6 +143,7 @@ pub const Device = struct {
     };
     const Command = union(enum) {
         set_render_target: *Resource,
+        set_depth_target: struct { depth: *Resource, clear_value: ?f32 },
         clear: hal.Color,
         bind_pipeline: *Pipeline,
         bind_vertex_buffer: *Resource,
@@ -160,6 +163,10 @@ pub const Device = struct {
         fn setRenderTarget(ptr: *anyopaque, target: *hal.Resource) hal.Error!void {
             const self: *RecordedCommands = @ptrCast(@alignCast(ptr));
             try self.append(.{ .set_render_target = resource(target) });
+        }
+        fn setDepthTarget(ptr: *anyopaque, depth: *hal.Resource, clear_value: ?f32) hal.Error!void {
+            const self: *RecordedCommands = @ptrCast(@alignCast(ptr));
+            try self.append(.{ .set_depth_target = .{ .depth = resource(depth), .clear_value = clear_value } });
         }
         fn clear(ptr: *anyopaque, color: hal.Color) hal.Error!void {
             const self: *RecordedCommands = @ptrCast(@alignCast(ptr));
@@ -214,6 +221,7 @@ pub const Device = struct {
         }
         const vtable = hal.CommandBuffer.VTable{
             .setRenderTarget = &setRenderTarget,
+            .setDepthTarget = &setDepthTarget,
             .clear = &clear,
             .bindPipeline = &bindPipeline,
             .bindVertexBuffer = &bindVertexBuffer,
@@ -336,6 +344,8 @@ pub const Device = struct {
             .memory_properties = memory_properties,
             .command_pool = .null,
             .render_pass = .null,
+            .depth_clear_pass = .null,
+            .depth_load_pass = .null,
             .descriptor_layout = .null,
             .pipeline_layout = .null,
             .samplers = .empty,
@@ -377,6 +387,8 @@ pub const Device = struct {
             .p_dependencies = null,
         };
         try check(vkCreateRenderPass(self.device, &render_pass_info, null, &self.render_pass));
+        self.depth_clear_pass = try self.createDepthPass(.clear);
+        self.depth_load_pass = try self.createDepthPass(.load);
         const stages: vk.ShaderStageFlags = .{ .vertex = true, .fragment = true };
         var descriptor_bindings = [_]vk.DescriptorSetLayoutBinding{
             .{ .binding = 0, .descriptor_type = .uniform_buffer, .descriptor_count = 1, .stage_flags = stages, .p_immutable_samplers = null },
@@ -397,6 +409,55 @@ pub const Device = struct {
             .p_push_constant_ranges = null,
         };
         try check(vkCreatePipelineLayout(self.device, &pipeline_layout_info, null, &self.pipeline_layout));
+    }
+
+    /// A render pass with the color target plus a depth attachment that is either cleared or kept.
+    /// Pipelines made against the clear pass work with the load pass, since both have the same
+    /// attachment formats.
+    fn createDepthPass(self: *Device, depth_op: enum { clear, load }) hal.Error!vk.RenderPass {
+        var attachments = [_]vk.AttachmentDescription{
+            .{
+                .flags = .{},
+                .format = .r8g8b8a8_unorm,
+                .samples = .{ .@"1" = true },
+                .load_op = .clear,
+                .store_op = .store,
+                .stencil_load_op = .dont_care,
+                .stencil_store_op = .dont_care,
+                .initial_layout = .color_attachment_optimal,
+                .final_layout = .color_attachment_optimal,
+            },
+            .{
+                .flags = .{},
+                .format = .d32_sfloat,
+                .samples = .{ .@"1" = true },
+                .load_op = if (depth_op == .clear) .clear else .load,
+                .store_op = .store,
+                .stencil_load_op = .dont_care,
+                .stencil_store_op = .dont_care,
+                .initial_layout = .depth_stencil_attachment_optimal,
+                .final_layout = .depth_stencil_attachment_optimal,
+            },
+        };
+        var color_ref: vk.AttachmentReference = .{ .attachment = 0, .layout = .color_attachment_optimal };
+        var depth_ref: vk.AttachmentReference = .{ .attachment = 1, .layout = .depth_stencil_attachment_optimal };
+        var subpass: vk.SubpassDescription = std.mem.zeroes(vk.SubpassDescription);
+        subpass.pipeline_bind_point = .graphics;
+        subpass.color_attachment_count = 1;
+        subpass.p_color_attachments = @ptrCast(&color_ref);
+        subpass.p_depth_stencil_attachment = &depth_ref;
+        var info: vk.RenderPassCreateInfo = .{
+            .flags = .{},
+            .attachment_count = attachments.len,
+            .p_attachments = &attachments,
+            .subpass_count = 1,
+            .p_subpasses = @ptrCast(&subpass),
+            .dependency_count = 0,
+            .p_dependencies = null,
+        };
+        var pass: vk.RenderPass = .null;
+        try check(vkCreateRenderPass(self.device, &info, null, &pass));
+        return pass;
     }
 
     const SamplerKey = struct {
@@ -477,6 +538,8 @@ pub const Device = struct {
         self.samplers.deinit(self.gpa);
         if (self.pipeline_layout != .null) vkDestroyPipelineLayout(self.device, self.pipeline_layout, null);
         if (self.descriptor_layout != .null) vkDestroyDescriptorSetLayout(self.device, self.descriptor_layout, null);
+        if (self.depth_load_pass != .null) vkDestroyRenderPass(self.device, self.depth_load_pass, null);
+        if (self.depth_clear_pass != .null) vkDestroyRenderPass(self.device, self.depth_clear_pass, null);
         if (self.render_pass != .null) vkDestroyRenderPass(self.device, self.render_pass, null);
         if (self.command_pool != .null) vkDestroyCommandPool(self.device, self.command_pool, null);
     }
@@ -550,22 +613,24 @@ pub const Device = struct {
         return value;
     }
     fn createImageResource(self: *Device, desc: anytype) hal.Error!*Resource {
-        if (desc.format != .rgba8_unorm or desc.samples != 1 or desc.depth != 1 or desc.cube or desc.array) return error.Unsupported;
+        const is_depth = desc.format == .depth32_float;
+        if ((desc.format != .rgba8_unorm and !is_depth) or desc.samples != 1 or desc.depth != 1 or desc.cube or desc.array) return error.Unsupported;
         if (desc.mip_levels == 0 or desc.mip_levels > 16 or desc.mip_levels > hal.mipLevelCount(desc.width, desc.height)) return error.Unsupported;
         const levels = desc.mip_levels;
+        if (is_depth and levels != 1) return error.Unsupported;
         const byte_size = if (levels == 1) (std.math.mul(usize, @as(usize, desc.width) * 4, desc.height) catch return error.OutOfMemory) else hal.mipChainBytes(desc.width, desc.height, levels, 4);
         const staging = try self.createMappedBuffer(byte_size, .{ .transfer_src = true, .transfer_dst = true });
         errdefer self.destroyMappedBuffer(staging.buffer, staging.memory);
         var image_info: vk.ImageCreateInfo = .{
             .flags = .{},
             .image_type = .@"2d",
-            .format = .r8g8b8a8_unorm,
+            .format = if (is_depth) .d32_sfloat else .r8g8b8a8_unorm,
             .extent = .{ .width = desc.width, .height = desc.height, .depth = 1 },
             .mip_levels = levels,
             .array_layers = 1,
             .samples = .{ .@"1" = true },
             .tiling = .optimal,
-            .usage = .{ .transfer_src = true, .transfer_dst = true, .sampled = true, .color_attachment = true },
+            .usage = .{ .transfer_src = true, .transfer_dst = true, .sampled = true, .color_attachment = !is_depth, .depth_stencil_attachment = is_depth },
             .sharing_mode = .exclusive,
             .queue_family_index_count = 0,
             .p_queue_family_indices = null,
@@ -582,7 +647,7 @@ pub const Device = struct {
         try check(vkAllocateMemory(self.device, &alloc_info, null, &image_memory));
         errdefer vkFreeMemory(self.device, image_memory, null);
         try check(vkBindImageMemory(self.device, image, image_memory, 0));
-        const image_view = try self.createImageView(image, .identity, levels);
+        const image_view = try self.createImageView(image, if (is_depth) .depth else .identity, levels);
         errdefer vkDestroyImageView(self.device, image_view, null);
         const value = self.gpa.create(Resource) catch return error.OutOfMemory;
         value.* = .{
@@ -601,24 +666,26 @@ pub const Device = struct {
             .mip_levels = levels,
         };
         @memset(value.mapped[0..byte_size], 0);
-        value.cpu_dirty = true;
+        // A depth buffer has no initial CPU contents to upload.
+        value.cpu_dirty = !is_depth;
         return value;
     }
 
-    const ViewKind = enum { identity, coverage };
+    const ViewKind = enum { identity, coverage, depth };
     fn createImageView(self: *Device, image: vk.Image, kind: ViewKind, levels: u8) hal.Error!vk.ImageView {
         const identity = .identity;
         const components: vk.ComponentMapping = switch (kind) {
             .identity => .{ .r = identity, .g = identity, .b = identity, .a = identity },
+            .depth => .{ .r = identity, .g = identity, .b = identity, .a = identity },
             .coverage => .{ .r = .one, .g = .one, .b = .one, .a = .r },
         };
         var info: vk.ImageViewCreateInfo = .{
             .flags = .{},
             .image = image,
             .view_type = .@"2d",
-            .format = .r8g8b8a8_unorm,
+            .format = if (kind == .depth) .d32_sfloat else .r8g8b8a8_unorm,
             .components = components,
-            .subresource_range = .{ .aspect_mask = .{ .color = true }, .base_mip_level = 0, .level_count = levels, .base_array_layer = 0, .layer_count = 1 },
+            .subresource_range = .{ .aspect_mask = if (kind == .depth) .{ .depth = true } else .{ .color = true }, .base_mip_level = 0, .level_count = levels, .base_array_layer = 0, .layer_count = 1 },
         };
         var view: vk.ImageView = .null;
         try check(vkCreateImageView(self.device, &info, null, &view));
@@ -821,9 +888,39 @@ pub const Device = struct {
         var handle: vk.Pipeline = .null;
         try check(vkCreateGraphicsPipelines(self.device, .null, 1, @ptrCast(&pipeline_info), null, @ptrCast(&handle)));
         errdefer vkDestroyPipeline(self.device, handle, null);
+
+        // The same pipeline for a pass that has a depth attachment, with the depth test from `desc`.
+        var depth_state: vk.PipelineDepthStencilStateCreateInfo = std.mem.zeroes(vk.PipelineDepthStencilStateCreateInfo);
+        depth_state.depth_test_enable = vk.Bool32.fromBool(desc.depth.test_enable);
+        depth_state.depth_write_enable = vk.Bool32.fromBool(desc.depth.write_enable);
+        depth_state.depth_compare_op = compareOp(desc.depth.compare_op);
+        depth_state.min_depth_bounds = 0;
+        depth_state.max_depth_bounds = 1;
+        rasterization.depth_bias_enable = vk.Bool32.fromBool(desc.depth.bias_enable);
+        rasterization.depth_bias_constant_factor = desc.depth.bias_constant;
+        rasterization.depth_bias_slope_factor = desc.depth.bias_slope;
+        rasterization.depth_bias_clamp = desc.depth.bias_clamp;
+        pipeline_info.p_depth_stencil_state = &depth_state;
+        pipeline_info.render_pass = self.depth_clear_pass;
+        var depth_handle: vk.Pipeline = .null;
+        try check(vkCreateGraphicsPipelines(self.device, .null, 1, @ptrCast(&pipeline_info), null, @ptrCast(&depth_handle)));
+        errdefer vkDestroyPipeline(self.device, depth_handle, null);
+
         const value = self.gpa.create(Pipeline) catch return error.OutOfMemory;
-        value.* = .{ .owner = self, .handle = handle };
+        value.* = .{ .owner = self, .handle = handle, .depth_handle = depth_handle };
         return @ptrCast(value);
+    }
+    fn compareOp(op: hal.CompareOp) vk.CompareOp {
+        return switch (op) {
+            .never => .never,
+            .less => .less,
+            .equal => .equal,
+            .less_or_equal => .less_or_equal,
+            .greater => .greater,
+            .not_equal => .not_equal,
+            .greater_or_equal => .greater_or_equal,
+            .always => .always,
+        };
     }
     fn vertexFormat(format: hal.Format) ?vk.Format {
         return switch (format) {
@@ -856,14 +953,21 @@ pub const Device = struct {
     fn destroyPipeline(_: *anyopaque, opaque_pipeline: *hal.Pipeline) void {
         const value = pipeline(opaque_pipeline);
         vkDestroyPipeline(value.owner.device, value.handle, null);
+        vkDestroyPipeline(value.owner.device, value.depth_handle, null);
         value.owner.gpa.destroy(value);
     }
 
     fn execute(self: *Device, commands: []const Command) hal.Error!void {
         var target: ?*Resource = null;
         var clear_color = hal.Color{ .r = 0, .g = 0, .b = 0, .a = 1 };
+        var depth_target: ?*Resource = null;
+        var depth_clear: ?f32 = null;
         for (commands) |command| switch (command) {
             .set_render_target => |value| target = value,
+            .set_depth_target => |value| {
+                depth_target = value.depth;
+                depth_clear = value.clear_value;
+            },
             .clear => |value| clear_color = value,
             .bind_texture => |binding| {
                 const texture = resource(binding.image);
@@ -873,14 +977,20 @@ pub const Device = struct {
         };
         const render_target = target orelse return error.InvalidArgument;
         if (render_target.kind != .image) return error.InvalidArgument;
-        render_target.cpu_dirty = false;
+        if (depth_target) |depth| {
+            if (depth.kind != .image or depth.format != .depth32_float or depth.width < render_target.width or depth.height < render_target.height) return error.InvalidArgument;
+            depth.cpu_dirty = false;
+        }
+        const pass = if (depth_target == null) self.render_pass else if (depth_clear != null) self.depth_clear_pass else self.depth_load_pass;
         const command_buffer = try self.beginOneShot();
         self.transition(command_buffer, render_target, .color_attachment_optimal);
+        if (depth_target) |depth| self.transition(command_buffer, depth, .depth_stencil_attachment_optimal);
+        const attachment_views = [_]vk.ImageView{ render_target.image_view, if (depth_target) |depth| depth.image_view else .null };
         var framebuffer_info: vk.FramebufferCreateInfo = .{
             .flags = .{},
-            .render_pass = self.render_pass,
-            .attachment_count = 1,
-            .p_attachments = @ptrCast(&render_target.image_view),
+            .render_pass = pass,
+            .attachment_count = if (depth_target == null) 1 else 2,
+            .p_attachments = &attachment_views,
             .width = render_target.width,
             .height = render_target.height,
             .layers = 1,
@@ -901,14 +1011,15 @@ pub const Device = struct {
         var descriptor_pool: vk.DescriptorPool = .null;
         try check(vkCreateDescriptorPool(self.device, &descriptor_pool_info, null, &descriptor_pool));
         defer vkDestroyDescriptorPool(self.device, descriptor_pool, null);
-        var clear_value: vk.ClearValue = undefined;
-        clear_value.color.float_32 = .{ clear_color.r, clear_color.g, clear_color.b, clear_color.a };
+        var clear_values: [2]vk.ClearValue = undefined;
+        clear_values[0].color.float_32 = .{ clear_color.r, clear_color.g, clear_color.b, clear_color.a };
+        clear_values[1].depth_stencil = .{ .depth = depth_clear orelse 1, .stencil = 0 };
         var begin_info: vk.RenderPassBeginInfo = .{
-            .render_pass = self.render_pass,
+            .render_pass = pass,
             .framebuffer = framebuffer,
             .render_area = .{ .offset = .{ .x = 0, .y = 0 }, .extent = .{ .width = render_target.width, .height = render_target.height } },
-            .clear_value_count = 1,
-            .p_clear_values = @ptrCast(&clear_value),
+            .clear_value_count = if (depth_target == null) 1 else 2,
+            .p_clear_values = &clear_values,
         };
         vkCmdBeginRenderPass(command_buffer, &begin_info, .@"inline");
         var viewport: vk.Viewport = .{ .x = 0, .y = 0, .width = @floatFromInt(render_target.width), .height = @floatFromInt(render_target.height), .min_depth = 0, .max_depth = 1 };
@@ -925,7 +1036,7 @@ pub const Device = struct {
             uniform_buffers.deinit(self.gpa);
         }
         for (commands) |command| switch (command) {
-            .bind_pipeline => |value| vkCmdBindPipeline(command_buffer, .graphics, value.handle),
+            .bind_pipeline => |value| vkCmdBindPipeline(command_buffer, .graphics, if (depth_target == null) value.handle else value.depth_handle),
             .bind_vertex_buffer => |value| {
                 const offset: vk.DeviceSize = 0;
                 vkCmdBindVertexBuffers(command_buffer, 0, 1, @ptrCast(&value.buffer), @ptrCast(&offset));
@@ -961,6 +1072,10 @@ pub const Device = struct {
         try self.endOneShot(command_buffer);
         render_target.layout = .color_attachment_optimal;
         render_target.gpu_dirty = true;
+        if (depth_target) |depth| {
+            depth.layout = .depth_stencil_attachment_optimal;
+            depth.gpu_dirty = true;
+        }
     }
 
     /// Allocate one descriptor set holding the bound uniform blocks and texture, and bind it.
@@ -1056,7 +1171,7 @@ pub const Device = struct {
         const command_buffer = try self.beginOneShot();
         self.transition(command_buffer, image, .transfer_src_optimal);
         var region: vk.BufferImageCopy = std.mem.zeroes(vk.BufferImageCopy);
-        region.image_subresource = .{ .aspect_mask = .{ .color = true }, .mip_level = 0, .base_array_layer = 0, .layer_count = 1 };
+        region.image_subresource = .{ .aspect_mask = if (image.format == .depth32_float) .{ .depth = true } else .{ .color = true }, .mip_level = 0, .base_array_layer = 0, .layer_count = 1 };
         region.image_extent = .{ .width = image.width, .height = image.height, .depth = 1 };
         vkCmdCopyImageToBuffer(command_buffer, image.image, .transfer_src_optimal, image.buffer, 1, @ptrCast(&region));
         try self.endOneShot(command_buffer);
@@ -1072,9 +1187,10 @@ pub const Device = struct {
             .src_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
             .dst_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
             .image = image.image,
-            .subresource_range = .{ .aspect_mask = .{ .color = true }, .base_mip_level = 0, .level_count = image.mip_levels, .base_array_layer = 0, .layer_count = 1 },
+            .subresource_range = .{ .aspect_mask = if (image.format == .depth32_float) .{ .depth = true } else .{ .color = true }, .base_mip_level = 0, .level_count = image.mip_levels, .base_array_layer = 0, .layer_count = 1 },
         };
         barrier.src_access_mask = switch (image.layout) {
+            .depth_stencil_attachment_optimal => .{ .depth_stencil_attachment_write = true },
             .color_attachment_optimal => .{ .color_attachment_write = true },
             .transfer_dst_optimal => .{ .transfer_write = true },
             .transfer_src_optimal => .{ .transfer_read = true },
@@ -1082,6 +1198,7 @@ pub const Device = struct {
             else => .{},
         };
         barrier.dst_access_mask = switch (next) {
+            .depth_stencil_attachment_optimal => .{ .depth_stencil_attachment_read = true, .depth_stencil_attachment_write = true },
             .color_attachment_optimal => .{ .color_attachment_write = true },
             .transfer_dst_optimal => .{ .transfer_write = true },
             .transfer_src_optimal => .{ .transfer_read = true },
@@ -1572,5 +1689,77 @@ test "Vulkan uniform blocks: the vertex block scales the quad and the fragment b
     const px = try dev.mapResource(target);
     // The quad covers NDC -0.5 to 0.5, which is pixels 2 to 5. Pixel (0, 0) stays clear.
     try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 255 }, px[0..4]);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 255, 0, 255 }, px[(4 * 8 + 4) * 4 ..][0..4]);
+}
+
+test "Vulkan depth: a far quad drawn after a near quad is rejected by the depth test" {
+    const glsl = @import("../../glsl.zig");
+    const gpa = std.testing.allocator;
+    const dev = Device.create(gpa) catch return error.SkipZigTest;
+    defer dev.deinit();
+    const vs_bytes = try glsl.compileForStage(gpa,
+        \\attribute vec3 position;
+        \\void main() { gl_Position = vec4(position, 1.0); }
+    , .vertex);
+    defer gpa.free(vs_bytes);
+    const fs_bytes = try glsl.compileForStage(gpa,
+        \\precision mediump float;
+        \\uniform vec4 uColor;
+        \\void main() { gl_FragColor = uColor; }
+    , .fragment);
+    defer gpa.free(fs_bytes);
+    const vs = try dev.createShaderModule(.{ .stage = .vertex, .code = vs_bytes });
+    defer dev.destroyShaderModule(vs);
+    const fs = try dev.createShaderModule(.{ .stage = .fragment, .code = fs_bytes });
+    defer dev.destroyShaderModule(fs);
+    const attrs = [_]hal.VertexAttribute{.{ .location = 0, .format = .r32g32b32_float, .offset = 0 }};
+    const pipe = try dev.createPipeline(.{
+        .vertex = vs,
+        .fragment = fs,
+        .vertex_layout = .{ .stride = 12, .attributes = &attrs },
+        .color_format = .rgba8_unorm,
+        .depth = .{ .test_enable = true, .write_enable = true, .compare_op = .less },
+    });
+    defer dev.destroyPipeline(pipe);
+
+    const quad = struct {
+        fn make(z: f32) [6][3]f32 {
+            return .{ .{ -1, -1, z }, .{ 1, -1, z }, .{ 1, 1, z }, .{ -1, -1, z }, .{ 1, 1, z }, .{ -1, 1, z } };
+        }
+    };
+    const near = quad.make(0.2);
+    const far = quad.make(0.8);
+    const near_vb = try dev.createResource(.{ .buffer = .{ .size = @sizeOf(@TypeOf(near)), .usage = .{ .vertex = true } } });
+    defer dev.destroyResource(near_vb);
+    @memcpy((try dev.mapResource(near_vb))[0..@sizeOf(@TypeOf(near))], std.mem.asBytes(&near));
+    const far_vb = try dev.createResource(.{ .buffer = .{ .size = @sizeOf(@TypeOf(far)), .usage = .{ .vertex = true } } });
+    defer dev.destroyResource(far_vb);
+    @memcpy((try dev.mapResource(far_vb))[0..@sizeOf(@TypeOf(far))], std.mem.asBytes(&far));
+    const color = try dev.createResource(.{ .buffer = .{ .size = 16, .usage = .{ .uniform = true } } });
+    defer dev.destroyResource(color);
+
+    const target = try dev.createResource(.{ .image = .{ .width = 8, .height = 8, .format = .rgba8_unorm, .usage = .{ .render_target = true } } });
+    defer dev.destroyResource(target);
+    const depth = try dev.createResource(.{ .image = .{ .width = 8, .height = 8, .format = .depth32_float, .usage = .{ .render_target = true } } });
+    defer dev.destroyResource(depth);
+    const ctx = try dev.createContext();
+    defer ctx.deinit();
+    const cb = try ctx.beginCommands();
+    defer cb.deinit();
+    try cb.setRenderTarget(target);
+    try cb.setDepthTarget(depth, 1.0);
+    try cb.clear(.{ .r = 0, .g = 0, .b = 0, .a = 1 });
+    try cb.bindPipeline(pipe);
+    // The near green quad first, then the far red quad over it.
+    @memcpy((try dev.mapResource(color))[0..16], std.mem.asBytes(&[4]f32{ 0, 1, 0, 1 }));
+    try cb.bindUniformBuffer(1, color);
+    try cb.bindVertexBuffer(near_vb);
+    try cb.draw(6, 0);
+    @memcpy((try dev.mapResource(color))[0..16], std.mem.asBytes(&[4]f32{ 1, 0, 0, 1 }));
+    try cb.bindUniformBuffer(1, color);
+    try cb.bindVertexBuffer(far_vb);
+    try cb.draw(6, 0);
+    try ctx.submit(cb);
+    const px = try dev.mapResource(target);
     try std.testing.expectEqualSlices(u8, &.{ 0, 255, 0, 255 }, px[(4 * 8 + 4) * 4 ..][0..4]);
 }
