@@ -284,6 +284,29 @@ pub const CommandBuffer = struct {
     };
 };
 
+/// Whether the image's texels sit in VRAM as bytes B,G,R,A. The 3D engine renders every 8-bit
+/// color target as A8R8G8B8, and a bgra8 texture is uploaded as given, while an rgba8 texture
+/// is swizzled from RGBA staging unchanged.
+fn storesBgra(img: *const Resource) bool {
+    return switch (img.format) {
+        .bgra8_unorm => true,
+        .rgba8_unorm, .rgba8_srgb => img.block_linear and !img.sampled,
+        else => false,
+    };
+}
+
+/// Exchange the IN_R and IN_B sources of a TIC, so a texel stored as B,G,R,A reads as R,G,B,A.
+fn swapTicRedBlue(tic: *[8]u32) void {
+    const in_r: u32 = 2;
+    const in_b: u32 = 4;
+    var shift: u5 = 0;
+    while (shift < 12) : (shift += 3) {
+        const src = (tic[3] >> shift) & 7;
+        const swapped = if (src == in_r) in_b else if (src == in_b) in_r else src;
+        tic[3] = (tic[3] & ~(@as(u32, 7) << shift)) | (swapped << shift);
+    }
+}
+
 /// A GPU command context: owns a GPFIFO channel bound to the 3D engine, the
 /// USERMODE doorbell, and a pushbuffer + completion semaphore. Records go to a
 /// CommandBuffer. submit() turns them into 3D-engine methods and runs them.
@@ -604,6 +627,7 @@ pub const Context = struct {
             // A ZF32 depth (sampler2DShadow) texture keeps fillTic's fixed R001 swizzle (depth in R,
             // what DEPTH_COMPARE fetches); GL does not swizzle depth textures, so skip the override.
             if (img.format != .depth32_float) gfx.setTicSwizzle(&tic, tb.swizzle);
+            if (storesBgra(img)) swapTicRedBlue(&tic);
             // The mip filter only engages when the image actually has a chain (else MIP_NONE keeps
             // the base level, matching the pre-mip behavior).
             var tsc = gfx.fillTsc(tb.filter, tb.address_u, tb.address_v, if (img.mip_levels > 1) tb.mip_filter else .none, tb.max_anisotropy);
