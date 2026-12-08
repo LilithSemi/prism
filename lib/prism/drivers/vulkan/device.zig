@@ -99,8 +99,7 @@ pub const Device = struct {
     render_pass: vk.RenderPass,
     descriptor_layout: vk.DescriptorSetLayout,
     pipeline_layout: vk.PipelineLayout,
-    linear_sampler: vk.Sampler,
-    nearest_sampler: vk.Sampler,
+    samplers: std.ArrayListUnmanaged(CachedSampler),
 
     const ResourceKind = enum { buffer, image };
     const Resource = struct {
@@ -116,6 +115,7 @@ pub const Device = struct {
         coverage_view: vk.ImageView = .null,
         width: u32 = 0,
         height: u32 = 0,
+        mip_levels: u8 = 1,
         format: hal.Format = .rgba8_unorm,
         layout: vk.ImageLayout = .undefined,
         cpu_dirty: bool = false,
@@ -316,8 +316,7 @@ pub const Device = struct {
             .render_pass = .null,
             .descriptor_layout = .null,
             .pipeline_layout = .null,
-            .linear_sampler = .null,
-            .nearest_sampler = .null,
+            .samplers = .empty,
         };
         errdefer self.destroySharedObjects();
         try self.createSharedObjects();
@@ -377,26 +376,73 @@ pub const Device = struct {
             .p_push_constant_ranges = null,
         };
         try check(vkCreatePipelineLayout(self.device, &pipeline_layout_info, null, &self.pipeline_layout));
-        self.linear_sampler = try self.createSampler(.linear);
-        self.nearest_sampler = try self.createSampler(.nearest);
     }
 
-    fn createSampler(self: *Device, filter: vk.Filter) hal.Error!vk.Sampler {
+    const SamplerKey = struct {
+        mag: hal.Filter,
+        min: hal.Filter,
+        mip: hal.MipFilter,
+        address_u: hal.AddressMode,
+        address_v: hal.AddressMode,
+        lod_bias: f32,
+        min_lod: f32,
+        max_lod: f32,
+    };
+    const CachedSampler = struct { key: SamplerKey, sampler: vk.Sampler };
+
+    fn samplerFor(self: *Device, binding: hal.TextureBinding) hal.Error!vk.Sampler {
+        const key = SamplerKey{
+            .mag = binding.filter,
+            .min = binding.min_filter,
+            .mip = binding.mip_filter,
+            .address_u = binding.address_u,
+            .address_v = binding.address_v,
+            .lod_bias = binding.lod_bias,
+            .min_lod = binding.min_lod,
+            .max_lod = binding.max_lod,
+        };
+        for (self.samplers.items) |cached| {
+            if (std.meta.eql(cached.key, key)) return cached.sampler;
+        }
+        const sampler = try self.createSampler(key);
+        errdefer vkDestroySampler(self.device, sampler, null);
+        self.samplers.append(self.gpa, .{ .key = key, .sampler = sampler }) catch return error.OutOfMemory;
+        return sampler;
+    }
+
+    fn vkFilter(filter: hal.Filter) vk.Filter {
+        return switch (filter) {
+            .nearest => .nearest,
+            .linear => .linear,
+        };
+    }
+
+    fn vkAddress(mode: hal.AddressMode) vk.SamplerAddressMode {
+        return switch (mode) {
+            .repeat => .repeat,
+            .clamp_to_edge => .clamp_to_edge,
+            .mirrored_repeat => .mirrored_repeat,
+        };
+    }
+
+    fn createSampler(self: *Device, key: SamplerKey) hal.Error!vk.Sampler {
+        // A sampler without a mip chain reads level zero only, which max_lod 0 enforces.
+        const mipmapped = key.mip != .none;
         var info: vk.SamplerCreateInfo = .{
             .flags = .{},
-            .mag_filter = filter,
-            .min_filter = filter,
-            .mipmap_mode = .nearest,
-            .address_mode_u = .clamp_to_edge,
-            .address_mode_v = .clamp_to_edge,
+            .mag_filter = vkFilter(key.mag),
+            .min_filter = vkFilter(key.min),
+            .mipmap_mode = if (key.mip == .linear) .linear else .nearest,
+            .address_mode_u = vkAddress(key.address_u),
+            .address_mode_v = vkAddress(key.address_v),
             .address_mode_w = .clamp_to_edge,
-            .mip_lod_bias = 0,
+            .mip_lod_bias = key.lod_bias,
             .anisotropy_enable = .false,
             .max_anisotropy = 1,
             .compare_enable = .false,
             .compare_op = .always,
-            .min_lod = 0,
-            .max_lod = 0,
+            .min_lod = if (mipmapped) @max(key.min_lod, 0) else 0,
+            .max_lod = if (mipmapped) @min(key.max_lod, 16) else 0,
             .border_color = .int_transparent_black,
             .unnormalized_coordinates = .false,
         };
@@ -406,8 +452,8 @@ pub const Device = struct {
     }
 
     fn destroySharedObjects(self: *Device) void {
-        if (self.nearest_sampler != .null) vkDestroySampler(self.device, self.nearest_sampler, null);
-        if (self.linear_sampler != .null) vkDestroySampler(self.device, self.linear_sampler, null);
+        for (self.samplers.items) |cached| vkDestroySampler(self.device, cached.sampler, null);
+        self.samplers.deinit(self.gpa);
         if (self.pipeline_layout != .null) vkDestroyPipelineLayout(self.device, self.pipeline_layout, null);
         if (self.descriptor_layout != .null) vkDestroyDescriptorSetLayout(self.device, self.descriptor_layout, null);
         if (self.render_pass != .null) vkDestroyRenderPass(self.device, self.render_pass, null);
@@ -483,8 +529,10 @@ pub const Device = struct {
         return value;
     }
     fn createImageResource(self: *Device, desc: anytype) hal.Error!*Resource {
-        if (desc.format != .rgba8_unorm or desc.samples != 1 or desc.depth != 1 or desc.cube or desc.array or desc.mip_levels != 1) return error.Unsupported;
-        const byte_size = std.math.mul(usize, @as(usize, desc.width) * 4, desc.height) catch return error.OutOfMemory;
+        if (desc.format != .rgba8_unorm or desc.samples != 1 or desc.depth != 1 or desc.cube or desc.array) return error.Unsupported;
+        if (desc.mip_levels == 0 or desc.mip_levels > 16 or desc.mip_levels > hal.mipLevelCount(desc.width, desc.height)) return error.Unsupported;
+        const levels = desc.mip_levels;
+        const byte_size = if (levels == 1) (std.math.mul(usize, @as(usize, desc.width) * 4, desc.height) catch return error.OutOfMemory) else hal.mipChainBytes(desc.width, desc.height, levels, 4);
         const staging = try self.createMappedBuffer(byte_size, .{ .transfer_src = true, .transfer_dst = true });
         errdefer self.destroyMappedBuffer(staging.buffer, staging.memory);
         var image_info: vk.ImageCreateInfo = .{
@@ -492,7 +540,7 @@ pub const Device = struct {
             .image_type = .@"2d",
             .format = .r8g8b8a8_unorm,
             .extent = .{ .width = desc.width, .height = desc.height, .depth = 1 },
-            .mip_levels = 1,
+            .mip_levels = levels,
             .array_layers = 1,
             .samples = .{ .@"1" = true },
             .tiling = .optimal,
@@ -513,7 +561,7 @@ pub const Device = struct {
         try check(vkAllocateMemory(self.device, &alloc_info, null, &image_memory));
         errdefer vkFreeMemory(self.device, image_memory, null);
         try check(vkBindImageMemory(self.device, image, image_memory, 0));
-        const image_view = try self.createImageView(image, .identity);
+        const image_view = try self.createImageView(image, .identity, levels);
         errdefer vkDestroyImageView(self.device, image_view, null);
         const value = self.gpa.create(Resource) catch return error.OutOfMemory;
         value.* = .{
@@ -529,6 +577,7 @@ pub const Device = struct {
             .width = desc.width,
             .height = desc.height,
             .format = desc.format,
+            .mip_levels = levels,
         };
         @memset(value.mapped[0..byte_size], 0);
         value.cpu_dirty = true;
@@ -536,7 +585,7 @@ pub const Device = struct {
     }
 
     const ViewKind = enum { identity, coverage };
-    fn createImageView(self: *Device, image: vk.Image, kind: ViewKind) hal.Error!vk.ImageView {
+    fn createImageView(self: *Device, image: vk.Image, kind: ViewKind, levels: u8) hal.Error!vk.ImageView {
         const identity = .identity;
         const components: vk.ComponentMapping = switch (kind) {
             .identity => .{ .r = identity, .g = identity, .b = identity, .a = identity },
@@ -548,7 +597,7 @@ pub const Device = struct {
             .view_type = .@"2d",
             .format = .r8g8b8a8_unorm,
             .components = components,
-            .subresource_range = .{ .aspect_mask = .{ .color = true }, .base_mip_level = 0, .level_count = 1, .base_array_layer = 0, .layer_count = 1 },
+            .subresource_range = .{ .aspect_mask = .{ .color = true }, .base_mip_level = 0, .level_count = levels, .base_array_layer = 0, .layer_count = 1 },
         };
         var view: vk.ImageView = .null;
         try check(vkCreateImageView(self.device, &info, null, &view));
@@ -841,7 +890,7 @@ pub const Device = struct {
                 var descriptor: vk.DescriptorSet = .null;
                 try check(vkAllocateDescriptorSets(self.device, &alloc_info, @ptrCast(&descriptor)));
                 var image_info: vk.DescriptorImageInfo = .{
-                    .sampler = if (binding_value.filter == .linear) self.linear_sampler else self.nearest_sampler,
+                    .sampler = try self.samplerFor(binding_value),
                     .image_view = view,
                     .image_layout = .shader_read_only_optimal,
                 };
@@ -881,16 +930,22 @@ pub const Device = struct {
         if (std.meta.eql(swizzle, [4]hal.Swizzle{ .r, .g, .b, .a })) return texture.image_view;
         const coverage = [4]hal.Swizzle{ .one, .one, .one, .r };
         if (!std.meta.eql(swizzle, coverage)) return error.Unsupported;
-        if (texture.coverage_view == .null) texture.coverage_view = try self.createImageView(texture.image, .coverage);
+        if (texture.coverage_view == .null) texture.coverage_view = try self.createImageView(texture.image, .coverage, texture.mip_levels);
         return texture.coverage_view;
     }
     fn upload(self: *Device, image: *Resource) hal.Error!void {
         const command_buffer = try self.beginOneShot();
         self.transition(command_buffer, image, .transfer_dst_optimal);
-        var region: vk.BufferImageCopy = std.mem.zeroes(vk.BufferImageCopy);
-        region.image_subresource = .{ .aspect_mask = .{ .color = true }, .mip_level = 0, .base_array_layer = 0, .layer_count = 1 };
-        region.image_extent = .{ .width = image.width, .height = image.height, .depth = 1 };
-        vkCmdCopyBufferToImage(command_buffer, image.buffer, image.image, .transfer_dst_optimal, 1, @ptrCast(&region));
+        var regions: [16]vk.BufferImageCopy = undefined;
+        const levels: usize = image.mip_levels;
+        for (regions[0..levels], 0..) |*region, level| {
+            const size = hal.mipLevelSize(image.width, image.height, @intCast(level));
+            region.* = std.mem.zeroes(vk.BufferImageCopy);
+            region.buffer_offset = hal.mipLevelOffset(image.width, image.height, @intCast(level), 4);
+            region.image_subresource = .{ .aspect_mask = .{ .color = true }, .mip_level = @intCast(level), .base_array_layer = 0, .layer_count = 1 };
+            region.image_extent = .{ .width = size[0], .height = size[1], .depth = 1 };
+        }
+        vkCmdCopyBufferToImage(command_buffer, image.buffer, image.image, .transfer_dst_optimal, @intCast(levels), &regions);
         self.transition(command_buffer, image, .shader_read_only_optimal);
         try self.endOneShot(command_buffer);
         image.cpu_dirty = false;
@@ -916,7 +971,7 @@ pub const Device = struct {
             .src_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
             .dst_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
             .image = image.image,
-            .subresource_range = .{ .aspect_mask = .{ .color = true }, .base_mip_level = 0, .level_count = 1, .base_array_layer = 0, .layer_count = 1 },
+            .subresource_range = .{ .aspect_mask = .{ .color = true }, .base_mip_level = 0, .level_count = image.mip_levels, .base_array_layer = 0, .layer_count = 1 },
         };
         barrier.src_access_mask = switch (image.layout) {
             .color_attachment_optimal => .{ .color_attachment_write = true },
@@ -1242,4 +1297,118 @@ test "Vulkan presentation preserves premultiplied window alpha" {
 test "Vulkan presentation falls back to opaque alpha" {
     const chosen = Device.chooseCompositeAlpha(.{ .opaque_khr = true });
     try std.testing.expect(chosen.opaque_khr);
+}
+
+const SampleCase = struct {
+    texture_size: u32,
+    levels: u8,
+    address: hal.AddressMode,
+    mip_filter: hal.MipFilter,
+    lod_bias: f32,
+};
+
+/// Draw a full-target quad with UVs spanning 0..2 and return the RGBA pixel at (`x`, `y`).
+fn sampleAt(gpa: std.mem.Allocator, case: SampleCase, x: u32, y: u32) !?[4]u8 {
+    const glsl = @import("../../glsl.zig");
+    const dev = Device.create(gpa) catch return null;
+    defer dev.deinit();
+    const vs_bytes = try glsl.compileForStage(gpa,
+        \\attribute vec2 position;
+        \\attribute vec2 aUV;
+        \\varying vec2 vUV;
+        \\void main() { gl_Position = vec4(position, 0.0, 1.0); vUV = aUV; }
+    , .vertex);
+    defer gpa.free(vs_bytes);
+    const fs_bytes = try glsl.compileForStage(gpa,
+        \\precision mediump float;
+        \\uniform sampler2D uTex;
+        \\varying vec2 vUV;
+        \\void main() { gl_FragColor = texture2D(uTex, vUV); }
+    , .fragment);
+    defer gpa.free(fs_bytes);
+    const vs = try dev.createShaderModule(.{ .stage = .vertex, .code = vs_bytes });
+    defer dev.destroyShaderModule(vs);
+    const fs = try dev.createShaderModule(.{ .stage = .fragment, .code = fs_bytes });
+    defer dev.destroyShaderModule(fs);
+    const attrs = [_]hal.VertexAttribute{
+        .{ .location = 0, .format = .r32g32_float, .offset = 0 },
+        .{ .location = 1, .format = .r32g32_float, .offset = 8 },
+    };
+    const pipe = try dev.createPipeline(.{
+        .vertex = vs,
+        .fragment = fs,
+        .vertex_layout = .{ .stride = 16, .attributes = &attrs },
+        .color_format = .rgba8_unorm,
+    });
+    defer dev.destroyPipeline(pipe);
+
+    const size = case.texture_size;
+    const tex = try dev.createResource(.{ .image = .{ .width = size, .height = size, .format = .rgba8_unorm, .usage = .{ .sampled = true }, .mip_levels = case.levels } });
+    defer dev.destroyResource(tex);
+    const texels = try dev.mapResource(tex);
+    if (case.levels == 1) {
+        // 2x2: red, green / blue, white.
+        const checker = [_]u8{ 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255 };
+        @memcpy(texels[0..checker.len], &checker);
+    } else {
+        // One flat color per level: red, green, blue, then white.
+        const colors = [_][4]u8{ .{ 255, 0, 0, 255 }, .{ 0, 255, 0, 255 }, .{ 0, 0, 255, 255 }, .{ 255, 255, 255, 255 } };
+        var level: u8 = 0;
+        while (level < case.levels) : (level += 1) {
+            const dims = hal.mipLevelSize(size, size, level);
+            const base = hal.mipLevelOffset(size, size, level, 4);
+            var i: usize = 0;
+            while (i < @as(usize, dims[0]) * dims[1]) : (i += 1) @memcpy(texels[base + i * 4 ..][0..4], &colors[level]);
+        }
+    }
+
+    const quad = [6][4]f32{
+        .{ -1, -1, 0, 0 }, .{ 1, -1, 2, 0 }, .{ 1, 1, 2, 2 },
+        .{ -1, -1, 0, 0 }, .{ 1, 1, 2, 2 },  .{ -1, 1, 0, 2 },
+    };
+    const vb = try dev.createResource(.{ .buffer = .{ .size = @sizeOf(@TypeOf(quad)), .usage = .{ .vertex = true } } });
+    defer dev.destroyResource(vb);
+    @memcpy((try dev.mapResource(vb))[0..@sizeOf(@TypeOf(quad))], std.mem.asBytes(&quad));
+
+    const target = try dev.createResource(.{ .image = .{ .width = 8, .height = 8, .format = .rgba8_unorm, .usage = .{ .render_target = true } } });
+    defer dev.destroyResource(target);
+    const ctx = try dev.createContext();
+    defer ctx.deinit();
+    const cb = try ctx.beginCommands();
+    defer cb.deinit();
+    try cb.setRenderTarget(target);
+    try cb.clear(.{ .r = 0, .g = 0, .b = 0, .a = 1 });
+    try cb.bindPipeline(pipe);
+    try cb.bindVertexBuffer(vb);
+    try cb.bindTexture(.{
+        .binding = 2,
+        .image = tex,
+        .filter = .nearest,
+        .min_filter = .nearest,
+        .mip_filter = case.mip_filter,
+        .address_u = case.address,
+        .address_v = case.address,
+        .lod_bias = case.lod_bias,
+    });
+    try cb.draw(6, 0);
+    try ctx.submit(cb);
+    const px = try dev.mapResource(target);
+    return px[(y * 8 + x) * 4 ..][0..4].*;
+}
+
+test "Vulkan sampler: repeat wraps and clamp holds the edge texel" {
+    const gpa = std.testing.allocator;
+    // Pixel (5, 1) has u in [1, 2) and v in [0, 1): the second tile of a 2x2 texture.
+    const wrapped = (try sampleAt(gpa, .{ .texture_size = 2, .levels = 1, .address = .repeat, .mip_filter = .none, .lod_bias = 0 }, 5, 1)) orelse return error.SkipZigTest;
+    try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, &wrapped);
+    const clamped = (try sampleAt(gpa, .{ .texture_size = 2, .levels = 1, .address = .clamp_to_edge, .mip_filter = .none, .lod_bias = 0 }, 5, 1)).?;
+    try std.testing.expectEqualSlices(u8, &.{ 0, 255, 0, 255 }, &clamped);
+}
+
+test "Vulkan mip chain: the LOD bias selects a coarser level" {
+    const gpa = std.testing.allocator;
+    const base = (try sampleAt(gpa, .{ .texture_size = 4, .levels = 3, .address = .repeat, .mip_filter = .nearest, .lod_bias = 0 }, 1, 1)) orelse return error.SkipZigTest;
+    try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, &base);
+    const coarse = (try sampleAt(gpa, .{ .texture_size = 4, .levels = 3, .address = .repeat, .mip_filter = .nearest, .lod_bias = 3 }, 1, 1)).?;
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 255, 255 }, &coarse);
 }
