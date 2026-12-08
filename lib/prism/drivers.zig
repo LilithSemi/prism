@@ -64,10 +64,22 @@ pub const Selected = struct { driver: Driver, device: driver.Device };
 /// The caller owns and must deinit the device. Returns null when no driver can
 /// draw here, not even the software fallback.
 pub fn createBestDevice(gpa: std.mem.Allocator, io: std.Io) ?Selected {
+    return createBestDeviceNoted(gpa, io, null);
+}
+
+/// Like `createBestDevice`, and records into `sink` why each skipped driver was skipped.
+pub fn createBestDeviceNoted(gpa: std.mem.Allocator, io: std.Io, sink: ?*@import("diagnostics.zig").Diagnostics) ?Selected {
     for (all) |d| {
-        if (!d.isAvailable(io)) continue;
-        const dev = d.createDevice(gpa, io) catch continue;
+        if (!d.isAvailable(io)) {
+            if (sink) |s| s.add(.note, .driver_skipped, "{s}: not available on this machine", .{d.name});
+            continue;
+        }
+        const dev = d.createDevice(gpa, io) catch |e| {
+            if (sink) |s| s.add(.note, .driver_skipped, "{s}: device creation failed ({s})", .{ d.name, @errorName(e) });
+            continue;
+        };
         if (!canDraw(gpa, dev)) {
+            if (sink) |s| s.add(.note, .driver_skipped, "{s}: the probe draw did not render", .{d.name});
             dev.deinit();
             continue;
         }

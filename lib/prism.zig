@@ -82,6 +82,7 @@ test "version is non-empty" {
 // behavior modules are reached transitively via the re-exports above. The
 // test-only files are referenced explicitly here.
 test {
+    _ = @import("prism/diagnostics.zig");
     _ = drivers;
     if (build_options.driver_software)
         _ = @import("prism/drivers/software.zig");

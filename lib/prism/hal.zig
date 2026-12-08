@@ -445,7 +445,12 @@ pub const Topology = enum {
     }
 };
 
+pub const diagnostics = @import("diagnostics.zig");
+
 pub const PipelineDesc = struct {
+    /// Optional sink for notes about this pipeline (a fragment input the vertex stage does not
+    /// write). Null records nothing.
+    diagnostics: ?diagnostics.Attach = null,
     vertex: *ShaderModule,
     fragment: *ShaderModule,
     vertex_layout: VertexLayout,
@@ -916,6 +921,7 @@ pub const Device = struct {
         return self.vtable.dispatchCompute(self.ptr, d);
     }
     pub fn createPipeline(self: Device, desc: PipelineDesc) Error!*Pipeline {
+        if (desc.diagnostics) |attach| diagnostics.checkVaryings(attach.sink, attach.vertex_code, attach.fragment_code);
         return self.vtable.createPipeline(self.ptr, desc);
     }
     pub fn destroyPipeline(self: Device, pipeline: *Pipeline) void {
