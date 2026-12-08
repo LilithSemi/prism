@@ -242,6 +242,11 @@ fn runVsVertex(t: *Resource, p: *Pipeline, prog: *const @import("pipeline.zig").
         if (prog.vs_inputs > inputs.len) return null;
         spirv_jit.runGraphics(&prog.vs, prog.vs_inputs, prog.vs_buffers, &inputs, vs_bufs[0..prog.vs_buffers], vout) catch return null;
     }
+    return clipToWindow(t, vout, viewport);
+}
+
+/// Map the clip-space position in `vout[0..4]` to window-space [x, y, z].
+fn clipToWindow(t: *const Resource, vout: *const [GfxOut.vertex_len]f32, viewport: ?hal.Viewport) [3]f32 {
     const w = if (vout[3] != 0) vout[3] else 1.0;
     // NDC -> window space (y down, no flip). glViewport maps NDC into
     // [vx, vx+vw] x [vy, vy+vh]. A null viewport is the full render target (byte-identical to
@@ -430,6 +435,85 @@ fn drawShaded(t: *Resource, p: *Pipeline, vs: VertexStream, first_vertex: u32, i
         screen[i] = .{ sv[0], sv[1] };
         screen_z[i] = sv[2];
     }
+    if (clipTriangle(&vouts)) |poly| {
+        var j: usize = 1;
+        while (j + 1 < poly.n) : (j += 1) {
+            const tri = [3][GfxOut.vertex_len]f32{ poly.v[0], poly.v[j], poly.v[j + 1] };
+            var tscreen: [3][2]f32 = undefined;
+            var tz: [3]f32 = undefined;
+            for (tri, 0..) |vo, k| {
+                const sv = clipToWindow(t, &vo, viewport);
+                tscreen[k] = .{ sv[0], sv[1] };
+                tz[k] = sv[2];
+            }
+            drawShadedTri(t, p, prog, &tri, tscreen, tz, depth_res, stencil_res, tex, scissor, viewport, ubo_ptrs[0..], extra_targets);
+        }
+        return;
+    }
+    drawShadedTri(t, p, prog, &vouts, screen, screen_z, depth_res, stencil_res, tex, scissor, viewport, ubo_ptrs[0..], extra_targets);
+}
+
+fn reciprocalW(w: f32) f32 {
+    return if (w > 0) 1.0 / w else 1.0;
+}
+
+const clip_epsilon: f32 = 1e-5;
+
+const ClipPlane = enum { z, w };
+
+const ClipPolygon = struct {
+    v: [6][GfxOut.vertex_len]f32,
+    n: usize,
+};
+
+/// Clip one clip-space triangle against the near plane (z >= 0) and w > epsilon, so a vertex
+/// behind the eye never reaches the perspective divide. Returns null when the triangle needs
+/// no clipping, otherwise the clipped polygon (empty when fully outside). Every output slot,
+/// varyings included, is interpolated linearly in clip space.
+fn clipTriangle(vouts: *const [3][GfxOut.vertex_len]f32) ?ClipPolygon {
+    var all_in = true;
+    for (vouts) |vo| {
+        if (!(vo[2] >= 0 and vo[3] > clip_epsilon)) all_in = false;
+    }
+    if (all_in) return null;
+    var a = ClipPolygon{ .v = undefined, .n = 3 };
+    a.v[0] = vouts[0];
+    a.v[1] = vouts[1];
+    a.v[2] = vouts[2];
+    const b = clipAgainst(a, .z);
+    return clipAgainst(b, .w);
+}
+
+fn clipDistance(v: *const [GfxOut.vertex_len]f32, plane: ClipPlane) f32 {
+    return switch (plane) {
+        .z => v[2],
+        .w => v[3] - clip_epsilon,
+    };
+}
+
+fn clipAgainst(poly: ClipPolygon, plane: ClipPlane) ClipPolygon {
+    var out = ClipPolygon{ .v = undefined, .n = 0 };
+    var i: usize = 0;
+    while (i < poly.n) : (i += 1) {
+        const cur = &poly.v[i];
+        const nxt = &poly.v[(i + 1) % poly.n];
+        const dc = clipDistance(cur, plane);
+        const dn = clipDistance(nxt, plane);
+        if (dc >= 0) {
+            out.v[out.n] = cur.*;
+            out.n += 1;
+        }
+        if ((dc >= 0) != (dn >= 0)) {
+            const s = dc / (dc - dn);
+            var k: usize = 0;
+            while (k < GfxOut.vertex_len) : (k += 1) out.v[out.n][k] = cur[k] + (nxt[k] - cur[k]) * s;
+            out.n += 1;
+        }
+    }
+    return out;
+}
+
+fn drawShadedTri(t: *Resource, p: *Pipeline, prog: *const @import("pipeline.zig").ShaderProgram, vouts: *const [3][GfxOut.vertex_len]f32, screen: [3][2]f32, screen_z: [3]f32, depth_res: ?*Resource, stencil_res: ?*Resource, tex: ?*const sampler.TexDesc, scissor: ?hal.ScissorRect, viewport: ?hal.Viewport, ubo_ptrs: []const ?[*]const u8, extra_targets: []const raster.ColorTarget) void {
     // The viewport also clips rasterization (fold it into the scissor box the raster clamps to).
     const clip = effectiveScissor(scissor, viewport);
 
@@ -506,7 +590,8 @@ fn drawShaded(t: *Resource, p: *Pipeline, vs: VertexStream, first_vertex: u32, i
     // The FS reads its `.descriptor` (UBO) params from `ubo_ptrs` by binding (rasterShadedFmt
     // uses prog.fs_buffer_bindings), so binding 0 (the VS block) and binding 1 (the FS block)
     // never collide. `ubo_ptrs` is binding-indexed (filled at ubos[binding] by the draw).
-    raster.rasterShadedFmt(t.bytes, t.width, t.height, t.format, samples, screen, &vouts, prog, depth_att, stencil_att, tex, ubo_ptrs[0..], p.blend, clip, extra_targets, .{
+    raster.rasterShadedFmt(t.bytes, t.width, t.height, t.format, samples, screen, vouts, prog, depth_att, stencil_att, tex, ubo_ptrs, p.blend, clip, extra_targets, .{
+        .inv_w = .{ reciprocalW(vouts[0][3]), reciprocalW(vouts[1][3]), reciprocalW(vouts[2][3]) },
         .alpha_to_coverage = p.alpha_to_coverage,
         .sample_coverage = p.sample_coverage,
         .sample_coverage_value = p.sample_coverage_value,
@@ -2938,4 +3023,128 @@ test "per-instance attributes: each instance reads its own offset and color" {
     try std.testing.expect(px[left + 0] > 200 and px[left + 1] < 50);
     try std.testing.expect(px[right + 1] > 200 and px[right + 0] < 50);
     try std.testing.expect(px[gap + 0] < 50 and px[gap + 1] < 50);
+}
+
+test "near plane: a vertex behind the eye is clipped instead of mirrored" {
+    const glsl = @import("../../glsl.zig");
+    const Device = @import("device.zig").Device;
+    const gpa = std.testing.allocator;
+    const W = 32;
+    const H = 32;
+
+    const vs_bytes = try glsl.compileForStage(gpa,
+        \\attribute vec4 position;
+        \\void main() { gl_Position = position; }
+    , .vertex);
+    defer gpa.free(vs_bytes);
+    const fs_bytes = try glsl.compileForStage(gpa,
+        \\precision mediump float;
+        \\void main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }
+    , .fragment);
+    defer gpa.free(fs_bytes);
+    const dev = try Device.create(gpa, std.testing.io);
+    defer dev.deinit();
+    const vs = try dev.createShaderModule(.{ .stage = .vertex, .code = vs_bytes });
+    defer dev.destroyShaderModule(vs);
+    const fs = try dev.createShaderModule(.{ .stage = .fragment, .code = fs_bytes });
+    defer dev.destroyShaderModule(fs);
+    const attrs = [_]hal.VertexAttribute{.{ .location = 0, .format = .r32g32b32a32_float, .offset = 0 }};
+    const pipe = try dev.createPipeline(.{
+        .vertex = vs,
+        .fragment = fs,
+        .vertex_layout = .{ .stride = 16, .attributes = &attrs },
+        .color_format = .rgba8_unorm,
+    });
+    defer dev.destroyPipeline(pipe);
+
+    // The third vertex has w < 0. Without clipping it lands at NDC (0, 2) and covers the
+    // top of the target. Clipped at the near plane the triangle only covers y in [-1, 0].
+    const vb = try dev.createResource(.{ .buffer = .{ .size = 3 * 16 } });
+    defer dev.destroyResource(vb);
+    putF32s(try dev.mapResource(vb), &.{
+        -1, -1, 0.5,  1,
+        1,  -1, 0.5,  1,
+        0,  1,  -0.5, -0.5,
+    });
+    const target = try dev.createResource(.{ .image = .{ .width = W, .height = H, .format = .rgba8_unorm } });
+    defer dev.destroyResource(target);
+    const ctx = try dev.createContext();
+    defer ctx.deinit();
+    const cb = try ctx.beginCommands();
+    defer cb.deinit();
+    try cb.setRenderTarget(target);
+    try cb.clear(.{ .r = 0, .g = 0, .b = 0, .a = 1 });
+    try cb.bindPipeline(pipe);
+    try cb.bindVertexBuffer(vb);
+    try cb.draw(3, 0);
+    try ctx.submit(cb);
+    const px = try dev.mapResource(target);
+    const low = (8 * W + 16) * 4;
+    const high = (28 * W + 16) * 4;
+    try std.testing.expect(px[low] > 200);
+    try std.testing.expect(px[high] < 50);
+}
+
+test "varyings interpolate perspective-correct across vertices with different w" {
+    const glsl = @import("../../glsl.zig");
+    const Device = @import("device.zig").Device;
+    const gpa = std.testing.allocator;
+    const W = 32;
+    const H = 32;
+
+    const vs_bytes = try glsl.compileForStage(gpa,
+        \\attribute vec4 position;
+        \\attribute float amount;
+        \\varying float vAmount;
+        \\void main() { gl_Position = position; vAmount = amount; }
+    , .vertex);
+    defer gpa.free(vs_bytes);
+    const fs_bytes = try glsl.compileForStage(gpa,
+        \\precision mediump float;
+        \\varying float vAmount;
+        \\void main() { gl_FragColor = vec4(vAmount, 0.0, 0.0, 1.0); }
+    , .fragment);
+    defer gpa.free(fs_bytes);
+    const dev = try Device.create(gpa, std.testing.io);
+    defer dev.deinit();
+    const vs = try dev.createShaderModule(.{ .stage = .vertex, .code = vs_bytes });
+    defer dev.destroyShaderModule(vs);
+    const fs = try dev.createShaderModule(.{ .stage = .fragment, .code = fs_bytes });
+    defer dev.destroyShaderModule(fs);
+    const attrs = [_]hal.VertexAttribute{
+        .{ .location = 0, .format = .r32g32b32a32_float, .offset = 0 },
+        .{ .location = 1, .format = .r32_float, .offset = 16 },
+    };
+    const pipe = try dev.createPipeline(.{
+        .vertex = vs,
+        .fragment = fs,
+        .vertex_layout = .{ .stride = 20, .attributes = &attrs },
+        .color_format = .rgba8_unorm,
+    });
+    defer dev.destroyPipeline(pipe);
+
+    // The right vertex sits three times further away. Halfway across the screen the
+    // perspective-correct value is 0.25, where a screen-space blend would give 0.5.
+    const vb = try dev.createResource(.{ .buffer = .{ .size = 3 * 20 } });
+    defer dev.destroyResource(vb);
+    putF32s(try dev.mapResource(vb), &.{
+        -1, -1, 0, 1, 0,
+        3,  -3, 0, 3, 1,
+        -1, 1,  0, 1, 0,
+    });
+    const target = try dev.createResource(.{ .image = .{ .width = W, .height = H, .format = .rgba8_unorm } });
+    defer dev.destroyResource(target);
+    const ctx = try dev.createContext();
+    defer ctx.deinit();
+    const cb = try ctx.beginCommands();
+    defer cb.deinit();
+    try cb.setRenderTarget(target);
+    try cb.clear(.{ .r = 0, .g = 0, .b = 0, .a = 1 });
+    try cb.bindPipeline(pipe);
+    try cb.bindVertexBuffer(vb);
+    try cb.draw(3, 0);
+    try ctx.submit(cb);
+    const px = try dev.mapResource(target);
+    const red = px[(1 * W + 16) * 4];
+    try std.testing.expect(red > 40 and red < 100);
 }

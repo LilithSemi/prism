@@ -659,6 +659,8 @@ pub const CoverageState = struct {
     sample_coverage_value: f32 = 1.0,
     /// GL_SAMPLE_COVERAGE_INVERT: invert which samples the coverage value keeps.
     sample_coverage_invert: bool = false,
+    /// Reciprocal clip-space w per vertex. The varyings interpolate perspective-correct with these.
+    inv_w: [3]f32 = .{ 1, 1, 1 },
 };
 
 pub fn rasterShadedFmt(
@@ -686,6 +688,7 @@ pub fn rasterShadedFmt(
     const bpp = pixelBytes(fmt);
     const ns: usize = if (samples > 1) samples else 1;
     const positions = samplePositions(samples);
+    const iw = coverage.inv_w;
 
     const p0 = screen[0];
     const p1 = screen[1];
@@ -898,7 +901,7 @@ pub fn rasterShadedFmt(
         const mask_full = blend.write_mask[0] and blend.write_mask[1] and blend.write_mask[2] and blend.write_mask[3];
         if (!blend.enable and !stencil_on and !has_frag_builtin and !prog.fs_writes_frag_depth and extra_targets.len == 0 and bias_offset == 0 and mask_full) {
             if (prog.fs_quad_entry) |qfe| {
-                rasterQuad(pixels, width, height, fmt, screen, vouts, prog, depth, area, sign, minx, maxx, miny, maxy, nvar, qfe, fs_bufs[0..fs_total_bufs], fs_total_bufs);
+                rasterQuad(pixels, width, height, fmt, screen, vouts, prog, depth, area, sign, minx, maxx, miny, maxy, nvar, qfe, fs_bufs[0..fs_total_bufs], fs_total_bufs, iw);
                 return;
             }
         }
@@ -923,9 +926,9 @@ pub fn rasterShadedFmt(
             while (k < nvar) : (k += 1) {
                 const rel = if (k < prog.fs_input_slots.len) prog.fs_input_slots[k] else @as(u32, @intCast(k));
                 const vi = GfxOut.varying_base + @min(@as(usize, rel), GfxOut.max_varying_locations * 4 - 1);
-                vy0[k] = vouts[0][vi];
-                vy1[k] = vouts[1][vi];
-                vy2[k] = vouts[2][vi];
+                vy0[k] = vouts[0][vi] * iw[0];
+                vy1[k] = vouts[1][vi] * iw[1];
+                vy2[k] = vouts[2][vi] * iw[2];
             }
         }
         const dz = if (depth != null) [3]f32{ vouts_screen_z(depth, 0), vouts_screen_z(depth, 1), vouts_screen_z(depth, 2) } else [3]f32{ 0, 0, 0 };
@@ -1016,6 +1019,9 @@ pub fn rasterShadedFmt(
                 while (k < nvar) : (k += 1) {
                     fs_in[k] = b0 * vy0[k] + b1 * vy1[k] + b2 * vy2[k];
                 }
+                const rpw = 1.0 / (b0 * iw[0] + b1 * iw[1] + b2 * iw[2]);
+                var kp: usize = 0;
+                while (kp < nvar) : (kp += 1) fs_in[kp] *= rpw;
                 // Defensive: if the FS somehow reads beyond nvar (fs_inputs > nvar, only
                 // possible if a future cap changes), zero the tail so it never reads garbage.
                 while (k < prog.fs_inputs and k < fs_in.len) : (k += 1) fs_in[k] = 0;
@@ -1150,11 +1156,12 @@ pub fn rasterShadedFmt(
             // pixel-center barycentrics. The FS's screen-space derivatives come through its
             // grad_buf pointer (assembled in fs_bufs above), not as float inputs.
             var fs_in: [spirv_jit.GfxOut.vertex_len]f32 = @splat(0);
+            const rpw = 1.0 / (cb0 * iw[0] + cb1 * iw[1] + cb2 * iw[2]);
             var k: usize = 0;
             while (k < nvar) : (k += 1) {
                 const rel = if (k < prog.fs_input_slots.len) prog.fs_input_slots[k] else @as(u32, @intCast(k));
                 const vi = GfxOut.varying_base + @min(@as(usize, rel), GfxOut.max_varying_locations * 4 - 1);
-                fs_in[k] = cb0 * vouts[0][vi] + cb1 * vouts[1][vi] + cb2 * vouts[2][vi];
+                fs_in[k] = (cb0 * vouts[0][vi] * iw[0] + cb1 * vouts[1][vi] * iw[1] + cb2 * vouts[2][vi] * iw[2]) * rpw;
             }
             if (has_frag_builtin) {
                 var fbz: f32 = 0;
@@ -1268,6 +1275,7 @@ fn rasterQuad(
     qfe: *const anyopaque,
     fs_bufs: []const ?[*]const u8,
     fs_total_bufs: usize,
+    iw: [3]f32,
 ) void {
     const bpp = pixelBytes(fmt);
     const p0 = screen[0];
@@ -1285,9 +1293,9 @@ fn rasterQuad(
         while (k < nvar) : (k += 1) {
             const rel = if (k < prog.fs_input_slots.len) prog.fs_input_slots[k] else @as(u32, @intCast(k));
             const vi = GfxOut.varying_base + @min(@as(usize, rel), GfxOut.max_varying_locations * 4 - 1);
-            vy0[k] = vouts[0][vi];
-            vy1[k] = vouts[1][vi];
-            vy2[k] = vouts[2][vi];
+            vy0[k] = vouts[0][vi] * iw[0];
+            vy1[k] = vouts[1][vi] * iw[1];
+            vy2[k] = vouts[2][vi] * iw[2];
         }
     }
     const dz = if (depth != null) [3]f32{ vouts_screen_z(depth, 0), vouts_screen_z(depth, 1), vouts_screen_z(depth, 2) } else [3]f32{ 0, 0, 0 };
@@ -1360,6 +1368,10 @@ fn rasterQuad(
             // Pack the quad's per-input varyings: input j -> <4 x f32> of the 4 lanes'
             // barycentric-interpolated value.
             var quad_in: [8]spirv_jit.Quad = undefined;
+            const q0: spirv_jit.Quad = .{ lane_b[0][0], lane_b[1][0], lane_b[2][0], lane_b[3][0] };
+            const q1: spirv_jit.Quad = .{ lane_b[0][1], lane_b[1][1], lane_b[2][1], lane_b[3][1] };
+            const q2: spirv_jit.Quad = .{ lane_b[0][2], lane_b[1][2], lane_b[2][2], lane_b[3][2] };
+            const rpwq: spirv_jit.Quad = @as(spirv_jit.Quad, @splat(1.0)) / (q0 * @as(spirv_jit.Quad, @splat(iw[0])) + q1 * @as(spirv_jit.Quad, @splat(iw[1])) + q2 * @as(spirv_jit.Quad, @splat(iw[2])));
             var k: usize = 0;
             while (k < prog.fs_inputs and k < quad_in.len) : (k += 1) {
                 const c0: spirv_jit.Quad = @splat(vy0[k]);
@@ -1368,7 +1380,7 @@ fn rasterQuad(
                 const bb0: spirv_jit.Quad = .{ lane_b[0][0], lane_b[1][0], lane_b[2][0], lane_b[3][0] };
                 const bb1: spirv_jit.Quad = .{ lane_b[0][1], lane_b[1][1], lane_b[2][1], lane_b[3][1] };
                 const bb2: spirv_jit.Quad = .{ lane_b[0][2], lane_b[1][2], lane_b[2][2], lane_b[3][2] };
-                quad_in[k] = bb0 * c0 + bb1 * c1 + bb2 * c2;
+                quad_in[k] = (bb0 * c0 + bb1 * c1 + bb2 * c2) * rpwq;
             }
 
             var qout: [spirv_jit.quad_out_len]f32 align(16) = @splat(0);
