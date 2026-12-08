@@ -16,7 +16,7 @@ const Command = union(enum) {
     set_depth_target: struct { resource: *Resource, clear: ?f32 },
     bind_uniform_buffer: struct { binding: u32, resource: *Resource },
     bind_texture: hal.TextureBinding,
-    draw: struct { vertex_count: u32, first_vertex: u32 },
+    draw: struct { vertex_count: u32, first_vertex: u32, instances: u32 = 1 },
 };
 
 pub const CommandBuffer = struct {
@@ -49,6 +49,14 @@ pub const CommandBuffer = struct {
         const self: *CommandBuffer = @ptrCast(@alignCast(ptr));
         self.cmds.append(self.gpa, .{ .draw = .{ .vertex_count = vertex_count, .first_vertex = first_vertex } }) catch return error.OutOfMemory;
     }
+    /// The shader reads the hardware instance index, so a nonzero first instance has no
+    /// way to reach it.
+    fn drawInstanced(ptr: *anyopaque, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32) hal.Error!void {
+        const self: *CommandBuffer = @ptrCast(@alignCast(ptr));
+        if (instance_count == 0) return;
+        if (first_instance != 0) return error.Unsupported;
+        self.cmds.append(self.gpa, .{ .draw = .{ .vertex_count = vertex_count, .first_vertex = first_vertex, .instances = instance_count } }) catch return error.OutOfMemory;
+    }
     fn setDepthTarget(ptr: *anyopaque, depth: *hal.Resource, clear_value: ?f32) hal.Error!void {
         const self: *CommandBuffer = @ptrCast(@alignCast(ptr));
         self.cmds.append(self.gpa, .{ .set_depth_target = .{ .resource = @ptrCast(@alignCast(depth)), .clear = clear_value } }) catch return error.OutOfMemory;
@@ -80,6 +88,7 @@ pub const CommandBuffer = struct {
         .bindPipeline = &bindPipeline,
         .bindVertexBuffer = &bindVertexBuffer,
         .draw = &draw,
+        .drawInstanced = &drawInstanced,
         .setDepthTarget = &setDepthTarget,
         .bindUniformBuffer = &bindUniformBuffer,
         .bindTexture = &bindTexture,
@@ -168,7 +177,7 @@ pub const Context = struct {
                     if (depth) |*z| z.clear = null;
                     count = 0;
                 }
-                draws[count] = .{ .pipeline = pipeline.?, .vertex = vertex, .count = d.vertex_count, .first = d.first_vertex, .uniforms = uniforms, .textures = textures };
+                draws[count] = .{ .pipeline = pipeline.?, .vertex = vertex, .count = d.vertex_count, .first = d.first_vertex, .instances = d.instances, .uniforms = uniforms, .textures = textures };
                 count += 1;
             },
         };

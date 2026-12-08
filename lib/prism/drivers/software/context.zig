@@ -3213,3 +3213,14 @@ test "a fragment shader reads more than eight varying scalars" {
     try std.testing.expectApproxEqAbs(@as(f32, 102), @as(f32, @floatFromInt(px[at + 1])), 2);
     try std.testing.expectApproxEqAbs(@as(f32, 51), @as(f32, @floatFromInt(px[at + 2])), 2);
 }
+
+test "the software command buffer reports instancing support" {
+    const Device = @import("device.zig").Device;
+    const dev = try Device.create(std.testing.allocator, std.testing.io);
+    defer dev.deinit();
+    const ctx = try dev.createContext();
+    defer ctx.deinit();
+    const cb = try ctx.beginCommands();
+    defer cb.deinit();
+    try std.testing.expect(cb.supportsInstancing());
+}

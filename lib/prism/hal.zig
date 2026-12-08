@@ -671,9 +671,14 @@ pub const CommandBuffer = struct {
     }
     pub fn drawInstanced(self: CommandBuffer, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32) Error!void {
         if (self.vtable.drawInstanced) |f| return f(self.ptr, vertex_count, instance_count, first_vertex, first_instance);
-        // Fallback for a driver without an instancing path: draw instance 0 only (the VS's
-        // gl_InstanceIndex is whatever the non-instanced path supplies, typically 0).
-        if (instance_count > 0) return self.vtable.draw(self.ptr, vertex_count, first_vertex);
+        if (instance_count == 0) return;
+        if (instance_count > 1 or first_instance != 0) return error.Unsupported;
+        return self.vtable.draw(self.ptr, vertex_count, first_vertex);
+    }
+    /// True when `drawInstanced` draws every instance and gives the vertex shader its
+    /// `gl_InstanceIndex`. Without it, a draw of more than one instance returns `Unsupported`.
+    pub fn supportsInstancing(self: CommandBuffer) bool {
+        return self.vtable.drawInstanced != null;
     }
     pub fn bindInstanceBuffer(self: CommandBuffer, buffer: *Resource) Error!void {
         const f = self.vtable.bindInstanceBuffer orelse return error.Unsupported;

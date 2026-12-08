@@ -150,7 +150,7 @@ pub const Device = struct {
         bind_texture: hal.TextureBinding,
         bind_uniform_buffer: struct { binding: u32, snapshot: []const u8 },
         set_scissor: ?hal.ScissorRect,
-        draw: struct { count: u32, first: u32 },
+        draw: struct { count: u32, first: u32, instances: u32 = 1, first_instance: u32 = 0 },
     };
 
     const RecordedCommands = struct {
@@ -207,6 +207,10 @@ pub const Device = struct {
             const self: *RecordedCommands = @ptrCast(@alignCast(ptr));
             try self.append(.{ .draw = .{ .count = count, .first = first } });
         }
+        fn drawInstanced(ptr: *anyopaque, count: u32, instances: u32, first: u32, first_instance: u32) hal.Error!void {
+            const self: *RecordedCommands = @ptrCast(@alignCast(ptr));
+            try self.append(.{ .draw = .{ .count = count, .first = first, .instances = instances, .first_instance = first_instance } });
+        }
         fn reset(ptr: *anyopaque) void {
             const self: *RecordedCommands = @ptrCast(@alignCast(ptr));
             self.freeSnapshots();
@@ -228,6 +232,7 @@ pub const Device = struct {
             .bindTexture = &bindTexture,
             .bindUniformBuffer = &bindUniformBuffer,
             .draw = &draw,
+            .drawInstanced = &drawInstanced,
             .setScissor = &setScissor,
             .reset = &reset,
             .deinit = &RecordedCommands.deinit,
@@ -1064,7 +1069,7 @@ pub const Device = struct {
                     try self.bindDescriptors(command_buffer, descriptor_pool, bound_texture, uniform_bytes, &uniform_buffers);
                     descriptors_dirty = false;
                 }
-                vkCmdDraw(command_buffer, value.count, 1, value.first, 0);
+                vkCmdDraw(command_buffer, value.count, value.instances, value.first, value.first_instance);
             },
             else => {},
         };

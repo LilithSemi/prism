@@ -14,6 +14,7 @@ pub const Draw = struct {
     vertex: ?*Resource,
     count: u32,
     first: u32,
+    instances: u32 = 1,
     uniforms: [8]?*Resource = @splat(null),
     textures: [8]?hal.TextureBinding = @splat(null),
 };
@@ -325,6 +326,7 @@ fn runPass(dev: *Device, target: *Resource, clear: ?hal.Color, draws: []const Dr
         const n = r.buildVdmStream(&one, @intCast(vs_usc.gpu_va + usc_offset - asahi.USC_EXEC_BASE), ppp.gpu_va + ppp_offset, @intCast(ppp_len / 4), init_ppp.gpu_va, @intCast(init_len / 4), viewport.gpu_va, @intCast(viewport_len / 4));
         put(&one, 24, (4 + vertex.varying_count) * 0x101); // VDM vertex outputs
         put(&one, n - 16, draw.count);
+        put(&one, n - 12, draw.instances);
         put(&one, n - 8, draw.first);
         @memcpy(vdm.cpu[stream_len..][0 .. n - 8], one[4 .. n - 4]);
         stream_len += n - 8;
