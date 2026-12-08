@@ -86,6 +86,9 @@ extern "vulkan" fn vkCmdBlitImage(vk.CommandBuffer, vk.Image, vk.ImageLayout, vk
 
 const formats = [_]hal.Format{ .rgba8_unorm, .bgra8_unorm };
 
+/// Uniform blocks bound at 0 (vertex stage) and 1 (fragment stage). The texture sits at binding 2.
+const uniform_binding_count = 2;
+
 pub const Device = struct {
     gpa: std.mem.Allocator,
     instance: vk.Instance,
@@ -142,6 +145,7 @@ pub const Device = struct {
         bind_pipeline: *Pipeline,
         bind_vertex_buffer: *Resource,
         bind_texture: hal.TextureBinding,
+        bind_uniform_buffer: struct { binding: u32, snapshot: []const u8 },
         set_scissor: ?hal.ScissorRect,
         draw: struct { count: u32, first: u32 },
     };
@@ -173,6 +177,21 @@ pub const Device = struct {
             const self: *RecordedCommands = @ptrCast(@alignCast(ptr));
             try self.append(.{ .bind_texture = binding });
         }
+        fn bindUniformBuffer(ptr: *anyopaque, binding: u32, buffer: *hal.Resource) hal.Error!void {
+            const self: *RecordedCommands = @ptrCast(@alignCast(ptr));
+            const value = resource(buffer);
+            if (value.kind != .buffer or binding >= uniform_binding_count) return error.InvalidArgument;
+            // The GL layer reuses one buffer per program, so copy the bytes now.
+            const snapshot = self.gpa.dupe(u8, value.mapped[0..value.size]) catch return error.OutOfMemory;
+            errdefer self.gpa.free(snapshot);
+            try self.append(.{ .bind_uniform_buffer = .{ .binding = binding, .snapshot = snapshot } });
+        }
+        fn freeSnapshots(self: *RecordedCommands) void {
+            for (self.commands.items) |command| switch (command) {
+                .bind_uniform_buffer => |value| self.gpa.free(value.snapshot),
+                else => {},
+            };
+        }
         fn setScissor(ptr: *anyopaque, rect: ?hal.ScissorRect) hal.Error!void {
             const self: *RecordedCommands = @ptrCast(@alignCast(ptr));
             try self.append(.{ .set_scissor = rect });
@@ -183,11 +202,13 @@ pub const Device = struct {
         }
         fn reset(ptr: *anyopaque) void {
             const self: *RecordedCommands = @ptrCast(@alignCast(ptr));
+            self.freeSnapshots();
             self.commands.clearRetainingCapacity();
         }
         fn deinit(ptr: *anyopaque) void {
             const self: *RecordedCommands = @ptrCast(@alignCast(ptr));
             const gpa = self.gpa;
+            self.freeSnapshots();
             self.commands.deinit(gpa);
             gpa.destroy(self);
         }
@@ -197,6 +218,7 @@ pub const Device = struct {
             .bindPipeline = &bindPipeline,
             .bindVertexBuffer = &bindVertexBuffer,
             .bindTexture = &bindTexture,
+            .bindUniformBuffer = &bindUniformBuffer,
             .draw = &draw,
             .setScissor = &setScissor,
             .reset = &reset,
@@ -355,17 +377,16 @@ pub const Device = struct {
             .p_dependencies = null,
         };
         try check(vkCreateRenderPass(self.device, &render_pass_info, null, &self.render_pass));
-        var descriptor_binding: vk.DescriptorSetLayoutBinding = .{
-            .binding = 2,
-            .descriptor_type = .combined_image_sampler,
-            .descriptor_count = 1,
-            .stage_flags = .{ .fragment = true },
-            .p_immutable_samplers = null,
+        const stages: vk.ShaderStageFlags = .{ .vertex = true, .fragment = true };
+        var descriptor_bindings = [_]vk.DescriptorSetLayoutBinding{
+            .{ .binding = 0, .descriptor_type = .uniform_buffer, .descriptor_count = 1, .stage_flags = stages, .p_immutable_samplers = null },
+            .{ .binding = 1, .descriptor_type = .uniform_buffer, .descriptor_count = 1, .stage_flags = stages, .p_immutable_samplers = null },
+            .{ .binding = 2, .descriptor_type = .combined_image_sampler, .descriptor_count = 1, .stage_flags = .{ .fragment = true }, .p_immutable_samplers = null },
         };
         var descriptor_info: vk.DescriptorSetLayoutCreateInfo = .{
             .flags = .{},
-            .binding_count = 1,
-            .p_bindings = @ptrCast(&descriptor_binding),
+            .binding_count = descriptor_bindings.len,
+            .p_bindings = &descriptor_bindings,
         };
         try check(vkCreateDescriptorSetLayout(self.device, &descriptor_info, null, &self.descriptor_layout));
         var pipeline_layout_info: vk.PipelineLayoutCreateInfo = .{
@@ -654,13 +675,31 @@ pub const Device = struct {
     }
     fn unmapResource(_: *anyopaque, _: *hal.Resource) void {}
 
+    fn withDefaultBindings(gpa: std.mem.Allocator, desc: hal.ShaderModuleDesc) hal.Error![]u8 {
+        const binding: u32 = switch (desc.stage) {
+            .vertex => 0,
+            .fragment => 1,
+            .compute => return gpa.dupe(u8, desc.code) catch error.OutOfMemory,
+        };
+        return @import("../../spirv.zig").bindPushConstants(gpa, desc.code, binding) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.InvalidArgument,
+        };
+    }
     fn createShader(ptr: *anyopaque, desc: hal.ShaderModuleDesc) hal.Error!*hal.ShaderModule {
         const self = cast(ptr);
         if (desc.code.len == 0 or desc.code.len % 4 != 0) return error.InvalidArgument;
+        // A GLES default uniform block is a push-constant block. Map it to uniform binding 0 (vertex) or 1 (fragment).
+        const patched = try withDefaultBindings(self.gpa, desc);
+        defer self.gpa.free(patched);
+        // The loader reads u32 words, and the patched bytes carry no alignment guarantee.
+        const words = self.gpa.alloc(u32, patched.len / 4) catch return error.OutOfMemory;
+        defer self.gpa.free(words);
+        @memcpy(std.mem.sliceAsBytes(words), patched);
         var info: vk.ShaderModuleCreateInfo = .{
             .flags = .{},
-            .code_size = desc.code.len,
-            .p_code = @ptrCast(@alignCast(desc.code.ptr)),
+            .code_size = patched.len,
+            .p_code = words.ptr,
         };
         var handle: vk.ShaderModule = .null;
         try check(vkCreateShaderModule(self.device, &info, null, &handle));
@@ -849,12 +888,15 @@ pub const Device = struct {
         var framebuffer: vk.Framebuffer = .null;
         try check(vkCreateFramebuffer(self.device, &framebuffer_info, null, &framebuffer));
         defer vkDestroyFramebuffer(self.device, framebuffer, null);
-        var pool_size: vk.DescriptorPoolSize = .{ .type = .combined_image_sampler, .descriptor_count = 256 };
+        var pool_sizes = [_]vk.DescriptorPoolSize{
+            .{ .type = .combined_image_sampler, .descriptor_count = 256 },
+            .{ .type = .uniform_buffer, .descriptor_count = 512 },
+        };
         var descriptor_pool_info: vk.DescriptorPoolCreateInfo = .{
             .flags = .{},
             .max_sets = 256,
-            .pool_size_count = 1,
-            .p_pool_sizes = @ptrCast(&pool_size),
+            .pool_size_count = pool_sizes.len,
+            .p_pool_sizes = &pool_sizes,
         };
         var descriptor_pool: vk.DescriptorPool = .null;
         try check(vkCreateDescriptorPool(self.device, &descriptor_pool_info, null, &descriptor_pool));
@@ -873,6 +915,15 @@ pub const Device = struct {
         vkCmdSetViewport(command_buffer, 0, 1, @ptrCast(&viewport));
         var full_scissor: vk.Rect2D = .{ .offset = .{ .x = 0, .y = 0 }, .extent = .{ .width = render_target.width, .height = render_target.height } };
         vkCmdSetScissor(command_buffer, 0, 1, @ptrCast(&full_scissor));
+        var bound_texture: ?hal.TextureBinding = null;
+        var uniform_bytes: [uniform_binding_count]?[]const u8 = @splat(null);
+        var descriptors_dirty = false;
+        // Uniform data lives in per-submit buffers, freed once the queue is idle.
+        var uniform_buffers: std.ArrayListUnmanaged(MappedBuffer) = .empty;
+        defer {
+            for (uniform_buffers.items) |buffer| self.destroyMappedBuffer(buffer.buffer, buffer.memory);
+            uniform_buffers.deinit(self.gpa);
+        }
         for (commands) |command| switch (command) {
             .bind_pipeline => |value| vkCmdBindPipeline(command_buffer, .graphics, value.handle),
             .bind_vertex_buffer => |value| {
@@ -880,32 +931,12 @@ pub const Device = struct {
                 vkCmdBindVertexBuffers(command_buffer, 0, 1, @ptrCast(&value.buffer), @ptrCast(&offset));
             },
             .bind_texture => |binding_value| {
-                const texture = resource(binding_value.image);
-                const view = try self.textureView(texture, binding_value.swizzle);
-                var alloc_info: vk.DescriptorSetAllocateInfo = .{
-                    .descriptor_pool = descriptor_pool,
-                    .descriptor_set_count = 1,
-                    .p_set_layouts = @ptrCast(&self.descriptor_layout),
-                };
-                var descriptor: vk.DescriptorSet = .null;
-                try check(vkAllocateDescriptorSets(self.device, &alloc_info, @ptrCast(&descriptor)));
-                var image_info: vk.DescriptorImageInfo = .{
-                    .sampler = try self.samplerFor(binding_value),
-                    .image_view = view,
-                    .image_layout = .shader_read_only_optimal,
-                };
-                var write: vk.WriteDescriptorSet = .{
-                    .dst_set = descriptor,
-                    .dst_binding = binding_value.binding,
-                    .dst_array_element = 0,
-                    .descriptor_count = 1,
-                    .descriptor_type = .combined_image_sampler,
-                    .p_image_info = @ptrCast(&image_info),
-                    .p_buffer_info = undefined,
-                    .p_texel_buffer_view = undefined,
-                };
-                vkUpdateDescriptorSets(self.device, 1, @ptrCast(&write), 0, null);
-                vkCmdBindDescriptorSets(command_buffer, .graphics, self.pipeline_layout, 0, 1, @ptrCast(&descriptor), 0, null);
+                bound_texture = binding_value;
+                descriptors_dirty = true;
+            },
+            .bind_uniform_buffer => |uniform| {
+                uniform_bytes[uniform.binding] = uniform.snapshot;
+                descriptors_dirty = true;
             },
             .set_scissor => |rect| {
                 var value = if (rect) |r| vk.Rect2D{
@@ -917,13 +948,83 @@ pub const Device = struct {
                 } else full_scissor;
                 vkCmdSetScissor(command_buffer, 0, 1, @ptrCast(&value));
             },
-            .draw => |value| vkCmdDraw(command_buffer, value.count, 1, value.first, 0),
+            .draw => |value| {
+                if (descriptors_dirty) {
+                    try self.bindDescriptors(command_buffer, descriptor_pool, bound_texture, uniform_bytes, &uniform_buffers);
+                    descriptors_dirty = false;
+                }
+                vkCmdDraw(command_buffer, value.count, 1, value.first, 0);
+            },
             else => {},
         };
         vkCmdEndRenderPass(command_buffer);
         try self.endOneShot(command_buffer);
         render_target.layout = .color_attachment_optimal;
         render_target.gpu_dirty = true;
+    }
+
+    /// Allocate one descriptor set holding the bound uniform blocks and texture, and bind it.
+    fn bindDescriptors(
+        self: *Device,
+        command_buffer: vk.CommandBuffer,
+        pool: vk.DescriptorPool,
+        texture: ?hal.TextureBinding,
+        uniforms: [uniform_binding_count]?[]const u8,
+        uniform_buffers: *std.ArrayListUnmanaged(MappedBuffer),
+    ) hal.Error!void {
+        var alloc_info: vk.DescriptorSetAllocateInfo = .{
+            .descriptor_pool = pool,
+            .descriptor_set_count = 1,
+            .p_set_layouts = @ptrCast(&self.descriptor_layout),
+        };
+        var descriptor: vk.DescriptorSet = .null;
+        try check(vkAllocateDescriptorSets(self.device, &alloc_info, @ptrCast(&descriptor)));
+        var writes: [uniform_binding_count + 1]vk.WriteDescriptorSet = undefined;
+        var buffer_infos: [uniform_binding_count]vk.DescriptorBufferInfo = undefined;
+        var write_count: u32 = 0;
+        for (uniforms, 0..) |maybe_bytes, binding| {
+            const bytes = maybe_bytes orelse continue;
+            if (bytes.len == 0) continue;
+            const allocation = try self.createMappedBuffer(bytes.len, .{ .uniform_buffer = true });
+            uniform_buffers.append(self.gpa, allocation) catch {
+                self.destroyMappedBuffer(allocation.buffer, allocation.memory);
+                return error.OutOfMemory;
+            };
+            @memcpy(allocation.mapped[0..bytes.len], bytes);
+            buffer_infos[binding] = .{ .buffer = allocation.buffer, .offset = 0, .range = bytes.len };
+            writes[write_count] = .{
+                .dst_set = descriptor,
+                .dst_binding = @intCast(binding),
+                .dst_array_element = 0,
+                .descriptor_count = 1,
+                .descriptor_type = .uniform_buffer,
+                .p_image_info = undefined,
+                .p_buffer_info = @ptrCast(&buffer_infos[binding]),
+                .p_texel_buffer_view = undefined,
+            };
+            write_count += 1;
+        }
+        var image_info: vk.DescriptorImageInfo = undefined;
+        if (texture) |binding_value| {
+            image_info = .{
+                .sampler = try self.samplerFor(binding_value),
+                .image_view = try self.textureView(resource(binding_value.image), binding_value.swizzle),
+                .image_layout = .shader_read_only_optimal,
+            };
+            writes[write_count] = .{
+                .dst_set = descriptor,
+                .dst_binding = binding_value.binding,
+                .dst_array_element = 0,
+                .descriptor_count = 1,
+                .descriptor_type = .combined_image_sampler,
+                .p_image_info = @ptrCast(&image_info),
+                .p_buffer_info = undefined,
+                .p_texel_buffer_view = undefined,
+            };
+            write_count += 1;
+        }
+        if (write_count != 0) vkUpdateDescriptorSets(self.device, write_count, &writes, 0, null);
+        vkCmdBindDescriptorSets(command_buffer, .graphics, self.pipeline_layout, 0, 1, @ptrCast(&descriptor), 0, null);
     }
 
     fn textureView(self: *Device, texture: *Resource, swizzle: [4]hal.Swizzle) hal.Error!vk.ImageView {
@@ -1411,4 +1512,65 @@ test "Vulkan mip chain: the LOD bias selects a coarser level" {
     try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, &base);
     const coarse = (try sampleAt(gpa, .{ .texture_size = 4, .levels = 3, .address = .repeat, .mip_filter = .nearest, .lod_bias = 3 }, 1, 1)).?;
     try std.testing.expectEqualSlices(u8, &.{ 0, 0, 255, 255 }, &coarse);
+}
+
+test "Vulkan uniform blocks: the vertex block scales the quad and the fragment block colors it" {
+    const glsl = @import("../../glsl.zig");
+    const gpa = std.testing.allocator;
+    const dev = Device.create(gpa) catch return error.SkipZigTest;
+    defer dev.deinit();
+    const vs_bytes = try glsl.compileForStage(gpa,
+        \\attribute vec2 position;
+        \\uniform vec4 uScale;
+        \\void main() { gl_Position = vec4(position * uScale.x, 0.0, 1.0); }
+    , .vertex);
+    defer gpa.free(vs_bytes);
+    const fs_bytes = try glsl.compileForStage(gpa,
+        \\precision mediump float;
+        \\uniform vec4 uColor;
+        \\void main() { gl_FragColor = uColor; }
+    , .fragment);
+    defer gpa.free(fs_bytes);
+    const vs = try dev.createShaderModule(.{ .stage = .vertex, .code = vs_bytes });
+    defer dev.destroyShaderModule(vs);
+    const fs = try dev.createShaderModule(.{ .stage = .fragment, .code = fs_bytes });
+    defer dev.destroyShaderModule(fs);
+    const attrs = [_]hal.VertexAttribute{.{ .location = 0, .format = .r32g32_float, .offset = 0 }};
+    const pipe = try dev.createPipeline(.{
+        .vertex = vs,
+        .fragment = fs,
+        .vertex_layout = .{ .stride = 8, .attributes = &attrs },
+        .color_format = .rgba8_unorm,
+    });
+    defer dev.destroyPipeline(pipe);
+
+    const quad = [6][2]f32{ .{ -1, -1 }, .{ 1, -1 }, .{ 1, 1 }, .{ -1, -1 }, .{ 1, 1 }, .{ -1, 1 } };
+    const vb = try dev.createResource(.{ .buffer = .{ .size = @sizeOf(@TypeOf(quad)), .usage = .{ .vertex = true } } });
+    defer dev.destroyResource(vb);
+    @memcpy((try dev.mapResource(vb))[0..@sizeOf(@TypeOf(quad))], std.mem.asBytes(&quad));
+    const vs_block = try dev.createResource(.{ .buffer = .{ .size = 16, .usage = .{ .uniform = true } } });
+    defer dev.destroyResource(vs_block);
+    @memcpy((try dev.mapResource(vs_block))[0..16], std.mem.asBytes(&[4]f32{ 0.5, 0, 0, 0 }));
+    const fs_block = try dev.createResource(.{ .buffer = .{ .size = 16, .usage = .{ .uniform = true } } });
+    defer dev.destroyResource(fs_block);
+    @memcpy((try dev.mapResource(fs_block))[0..16], std.mem.asBytes(&[4]f32{ 0, 1, 0, 1 }));
+
+    const target = try dev.createResource(.{ .image = .{ .width = 8, .height = 8, .format = .rgba8_unorm, .usage = .{ .render_target = true } } });
+    defer dev.destroyResource(target);
+    const ctx = try dev.createContext();
+    defer ctx.deinit();
+    const cb = try ctx.beginCommands();
+    defer cb.deinit();
+    try cb.setRenderTarget(target);
+    try cb.clear(.{ .r = 0, .g = 0, .b = 0, .a = 1 });
+    try cb.bindPipeline(pipe);
+    try cb.bindVertexBuffer(vb);
+    try cb.bindUniformBuffer(0, vs_block);
+    try cb.bindUniformBuffer(1, fs_block);
+    try cb.draw(6, 0);
+    try ctx.submit(cb);
+    const px = try dev.mapResource(target);
+    // The quad covers NDC -0.5 to 0.5, which is pixels 2 to 5. Pixel (0, 0) stays clear.
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 255 }, px[0..4]);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 255, 0, 255 }, px[(4 * 8 + 4) * 4 ..][0..4]);
 }
