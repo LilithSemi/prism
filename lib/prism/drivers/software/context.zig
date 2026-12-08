@@ -3148,3 +3148,68 @@ test "varyings interpolate perspective-correct across vertices with different w"
     const red = px[(1 * W + 16) * 4];
     try std.testing.expect(red > 40 and red < 100);
 }
+
+test "a fragment shader reads more than eight varying scalars" {
+    const glsl = @import("../../glsl.zig");
+    const Device = @import("device.zig").Device;
+    const gpa = std.testing.allocator;
+    const W = 8;
+    const H = 8;
+
+    const vs_bytes = try glsl.compileForStage(gpa,
+        \\attribute vec4 position;
+        \\varying vec4 vA;
+        \\varying vec4 vB;
+        \\varying vec4 vC;
+        \\void main() {
+        \\    gl_Position = position;
+        \\    vA = vec4(0.1);
+        \\    vB = vec4(0.2);
+        \\    vC = vec4(0.3);
+        \\}
+    , .vertex);
+    defer gpa.free(vs_bytes);
+    const fs_bytes = try glsl.compileForStage(gpa,
+        \\precision mediump float;
+        \\varying vec4 vA;
+        \\varying vec4 vB;
+        \\varying vec4 vC;
+        \\void main() { gl_FragColor = vec4(vA.x + vB.y + vC.z, vA.w + vC.w, vB.x, 1.0); }
+    , .fragment);
+    defer gpa.free(fs_bytes);
+    const dev = try Device.create(gpa, std.testing.io);
+    defer dev.deinit();
+    const vs = try dev.createShaderModule(.{ .stage = .vertex, .code = vs_bytes });
+    defer dev.destroyShaderModule(vs);
+    const fs = try dev.createShaderModule(.{ .stage = .fragment, .code = fs_bytes });
+    defer dev.destroyShaderModule(fs);
+    const attrs = [_]hal.VertexAttribute{.{ .location = 0, .format = .r32g32b32a32_float, .offset = 0 }};
+    const pipe = try dev.createPipeline(.{
+        .vertex = vs,
+        .fragment = fs,
+        .vertex_layout = .{ .stride = 16, .attributes = &attrs },
+        .color_format = .rgba8_unorm,
+    });
+    defer dev.destroyPipeline(pipe);
+
+    const vb = try dev.createResource(.{ .buffer = .{ .size = 3 * 16 } });
+    defer dev.destroyResource(vb);
+    putF32s(try dev.mapResource(vb), &.{ -1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1 });
+    const target = try dev.createResource(.{ .image = .{ .width = W, .height = H, .format = .rgba8_unorm } });
+    defer dev.destroyResource(target);
+    const ctx = try dev.createContext();
+    defer ctx.deinit();
+    const cb = try ctx.beginCommands();
+    defer cb.deinit();
+    try cb.setRenderTarget(target);
+    try cb.clear(.{ .r = 0, .g = 0, .b = 0, .a = 1 });
+    try cb.bindPipeline(pipe);
+    try cb.bindVertexBuffer(vb);
+    try cb.draw(3, 0);
+    try ctx.submit(cb);
+    const px = try dev.mapResource(target);
+    const at = (4 * W + 4) * 4;
+    try std.testing.expectApproxEqAbs(@as(f32, 153), @as(f32, @floatFromInt(px[at])), 2);
+    try std.testing.expectApproxEqAbs(@as(f32, 102), @as(f32, @floatFromInt(px[at + 1])), 2);
+    try std.testing.expectApproxEqAbs(@as(f32, 51), @as(f32, @floatFromInt(px[at + 2])), 2);
+}

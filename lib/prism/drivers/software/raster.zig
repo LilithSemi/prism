@@ -1367,7 +1367,7 @@ fn rasterQuad(
 
             // Pack the quad's per-input varyings: input j -> <4 x f32> of the 4 lanes'
             // barycentric-interpolated value.
-            var quad_in: [8]spirv_jit.Quad = undefined;
+            var quad_in: [spirv_jit.MAX_FS_INPUTS]spirv_jit.Quad = undefined;
             const q0: spirv_jit.Quad = .{ lane_b[0][0], lane_b[1][0], lane_b[2][0], lane_b[3][0] };
             const q1: spirv_jit.Quad = .{ lane_b[0][1], lane_b[1][1], lane_b[2][1], lane_b[3][1] };
             const q2: spirv_jit.Quad = .{ lane_b[0][2], lane_b[1][2], lane_b[2][2], lane_b[3][2] };
