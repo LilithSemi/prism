@@ -219,6 +219,7 @@ pub const Context = struct {
         // size-dependent cmd_render/PBE/region-clip/isp_merge fields scale with
         // target.width/height). clearColorTo writes `c` to the target BO (its
         // gpu_va + size) on the GPU.
+        self.dev.scratch.release(self.dev);
         asahi.clearColorTo(
             &self.dev.dev,
             self.dev.vm_id,

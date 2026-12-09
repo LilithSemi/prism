@@ -43,6 +43,8 @@ pub const Device = struct {
     /// Bump GPU-VA allocator for resources. Monotonic, 16-KiB-page aligned, above
     /// the render-infra range so resource VAs never collide with it.
     next_va: u64 = RESOURCE_VA_BASE,
+    /// Render pass buffers kept between passes. The asahi clear and compute helpers use the same fixed VAs, so release them first.
+    scratch: @import("render.zig").Scratch = .{},
 
     pub fn halDevice(self: *Device) hal.Device {
         return .{ .ptr = self, .vtable = &vtable };
@@ -54,6 +56,7 @@ pub const Device = struct {
         self.gpa = gpa;
         self.io = io;
         self.next_va = RESOURCE_VA_BASE;
+        self.scratch = .{};
 
         self.dev = asahi.Device.open(io) catch |e| return aserr(e);
         errdefer self.dev.deinit();
@@ -245,6 +248,7 @@ pub const Device = struct {
             const r: *Resource = @ptrCast(@alignCast(res));
             asahi.cleanToPoC(r.bo.cpu);
         }
+        self.scratch.release(self);
         asahi.runCompute(
             &self.dev,
             self.vm_id,
@@ -287,6 +291,7 @@ pub const Device = struct {
     fn deinit(ptr: *anyopaque) void {
         const self: *Device = @ptrCast(@alignCast(ptr));
         const gpa = self.gpa;
+        self.scratch.release(self);
         self.dev.queueDestroy(self.queue_id);
         self.dev.vmDestroy(self.vm_id);
         self.dev.deinit();
@@ -314,6 +319,7 @@ pub const Device = struct {
 // Pull the context + surface + shader tests into the driver's test set.
 test {
     _ = @import("context.zig");
+    _ = @import("render.zig");
     _ = @import("shader.zig");
     _ = @import("pipeline.zig");
     _ = @import("e2e_test.zig");

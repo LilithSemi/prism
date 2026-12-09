@@ -31,6 +31,101 @@ fn depthOffset(x: usize, y: usize, width: usize) usize {
     return (((y / 64) * (width / 64) + x / 64) * 4096 + morton) * 4;
 }
 
+const morton_table: [64 * 64]u16 = blk: {
+    @setEvalBranchQuota(100_000);
+    var table: [64 * 64]u16 = undefined;
+    for (0..64) |y| for (0..64) |x| {
+        table[y * 64 + x] = @intCast(depthOffset(x, y, 64) / 4);
+    };
+    break :blk table;
+};
+
+/// Copy a linear depth image into the tiled layout of the depth buffer.
+fn depthToTiled(tiled: []u8, linear: []const u8, width: usize, height: usize, tiled_width: usize) void {
+    for (0..height) |y| {
+        const row = morton_table[(y & 63) * 64 ..][0..64];
+        const tile_row = (y >> 6) * (tiled_width / 64);
+        for (0..width) |x| {
+            const to = ((tile_row + (x >> 6)) * 4096 + row[x & 63]) * 4;
+            const from = (y * width + x) * 4;
+            @memcpy(tiled[to..][0..4], linear[from..][0..4]);
+        }
+    }
+}
+
+/// Inverse of depthToTiled.
+fn depthFromTiled(linear: []u8, tiled: []const u8, width: usize, height: usize, tiled_width: usize) void {
+    for (0..height) |y| {
+        const row = morton_table[(y & 63) * 64 ..][0..64];
+        const tile_row = (y >> 6) * (tiled_width / 64);
+        for (0..width) |x| {
+            const from = ((tile_row + (x >> 6)) * 4096 + row[x & 63]) * 4;
+            const to = (y * width + x) * 4;
+            @memcpy(linear[to..][0..4], tiled[from..][0..4]);
+        }
+    }
+}
+
+/// Identity set used to run each cache clean or texture upload once per pass.
+const SeenSet = struct {
+    items: [64]*const anyopaque = undefined,
+    len: usize = 0,
+
+    /// Returns true when `item` was not in the set. A full set reports every new item as unseen.
+    fn add(self: *SeenSet, item: *const anyopaque) bool {
+        for (self.items[0..self.len]) |seen| if (seen == item) return false;
+        if (self.len < self.items.len) {
+            self.items[self.len] = item;
+            self.len += 1;
+        }
+        return true;
+    }
+};
+
+/// Render infrastructure buffers kept between passes. Every pass waits for the
+/// GPU before it returns, so the next pass can write into the same buffers.
+pub const Scratch = struct {
+    bos: [19]?asahi.Bo = @splat(null),
+    depth: ?asahi.Bo = null,
+
+    pub fn release(self: *Scratch, dev: *Device) void {
+        for (&self.bos) |*slot| if (slot.*) |bo| {
+            dev.dev.freeBo(dev.vm_id, bo);
+            slot.* = null;
+        };
+        if (self.depth) |bo| dev.dev.freeBo(dev.vm_id, bo);
+        self.depth = null;
+    }
+
+    fn acquire(self: *Scratch, dev: *Device, index: usize, size: usize, va: u64) hal.Error!asahi.Bo {
+        if (self.bos[index]) |bo| {
+            if (bo.size >= size) {
+                var view = bo;
+                view.cpu = bo.cpu[0..size];
+                @memset(view.cpu, 0);
+                return view;
+            }
+            dev.dev.freeBo(dev.vm_id, bo);
+            self.bos[index] = null;
+        }
+        const bo = dev.dev.allocBo(dev.vm_id, size, va) catch |e| return aserr(e);
+        self.bos[index] = bo;
+        @memset(bo.cpu, 0);
+        return bo;
+    }
+
+    fn acquireDepth(self: *Scratch, dev: *Device, size: usize) hal.Error!asahi.Bo {
+        if (self.depth) |bo| {
+            if (bo.size == size) return bo;
+            dev.dev.freeBo(dev.vm_id, bo);
+            self.depth = null;
+        }
+        const bo = dev.dev.allocBo(dev.vm_id, size, asahi.USC_EXEC_BASE + 0x1000_0000) catch |e| return aserr(e);
+        self.depth = bo;
+        return bo;
+    }
+};
+
 fn put(buf: []u8, offset: usize, value: u32) void {
     std.mem.writeInt(u32, buf[offset..][0..4], value, .little);
 }
@@ -145,16 +240,13 @@ fn runPass(dev: *Device, target: *Resource, clear: ?hal.Color, draws: []const Dr
         vertex_bytes = std.mem.alignForward(usize, vertex_bytes, 64) + draw.pipeline.vertex.len;
         fragment_bytes = std.mem.alignForward(usize, fragment_bytes, 64) + draw.pipeline.fragment.len;
     }
-    var allocated: usize = 0;
-    defer for (bos[0..allocated]) |bo| dev.dev.freeBo(dev.vm_id, bo);
+    errdefer dev.scratch.release(dev);
     for (&bos, 0..) |*bo, i| {
         const size = if (i == 0) @max(PAGE, std.mem.alignForward(usize, vertex_bytes, PAGE)) else if (i == 1) @max(PAGE, std.mem.alignForward(usize, fragment_bytes, PAGE)) else PAGE;
         // Shader streams grow with the number of draws. Give them separate VA
         // ranges so larger programs cannot overlap the per-pass state pages.
         const va = asahi.USC_EXEC_BASE + if (i == 0) @as(u64, 0x0100_0000) else if (i == 1) @as(u64, 0x0200_0000) else (i + 1) * PAGE;
-        bo.* = dev.dev.allocBo(dev.vm_id, size, va) catch |e| return aserr(e);
-        allocated += 1;
-        @memset(bo.cpu, 0);
+        bo.* = try dev.scratch.acquire(dev, i, size, va);
     }
     const vs_code = bos[0];
     const fs_code = bos[1];
@@ -182,16 +274,12 @@ fn runPass(dev: *Device, target: *Resource, clear: ?hal.Color, draws: []const Dr
     }
     const depth_width = std.mem.alignForward(u32, target.width, 64);
     const depth_height = std.mem.alignForward(u32, target.height, 64);
-    const depth_bo = if (depth != null) dev.dev.allocBo(dev.vm_id, @as(u64, depth_width) * depth_height * 4, asahi.USC_EXEC_BASE + 0x1000_0000) catch |e| return aserr(e) else null;
-    defer if (depth_bo) |bo| dev.dev.freeBo(dev.vm_id, bo);
+    const depth_bo = if (depth != null) try dev.scratch.acquireDepth(dev, @as(usize, depth_width) * depth_height * 4) else null;
     if (depth) |d| {
         const bo = depth_bo.?;
         asahi.cleanInvalidateToPoC(d.resource.bo.cpu);
         if (d.clear == null) {
-            for (0..target.height) |y| for (0..target.width) |x| {
-                const offset = (y * target.width + x) * 4;
-                @memcpy(bo.cpu[depthOffset(x, y, depth_width)..][0..4], d.resource.bo.cpu[offset..][0..4]);
-            };
+            depthToTiled(bo.cpu, d.resource.bo.cpu, target.width, target.height, depth_width);
         }
         asahi.cleanToPoC(bo.cpu);
     }
@@ -233,6 +321,9 @@ fn runPass(dev: *Device, target: *Resource, clear: ?hal.Color, draws: []const Dr
 
     var vs_offset: usize = 0;
     var fs_offset: usize = 0;
+    var cleaned: SeenSet = .{};
+    var staged: [16]struct { image: *Resource, va: u64 } = undefined;
+    var staged_count: usize = 0;
     // A clear/zero-vertex pass still requires a valid barrier + terminate stream.
     put(vdm.cpu, 0, (1 << 29) | (1 << 3));
     var stream_len: usize = 4;
@@ -245,7 +336,7 @@ fn runPass(dev: *Device, target: *Resource, clear: ?hal.Color, draws: []const Dr
         var bases: [8]u64 = @splat(0);
         for (draw.uniforms, 0..) |resource, binding| if (resource) |res| {
             bases[binding] = res.bo.gpu_va;
-            asahi.cleanToPoC(res.bo.cpu);
+            if (cleaned.add(res)) asahi.cleanToPoC(res.bo.cpu);
         };
         try vertex.patchUniforms(&bases);
         @memcpy(vs_code.cpu[vs_offset..][0..vertex.len], vertex.bytes[0..vertex.len]);
@@ -260,10 +351,15 @@ fn runPass(dev: *Device, target: *Resource, clear: ?hal.Color, draws: []const Dr
             const image: *Resource = @ptrCast(@alignCast(b.image));
             const image_stride = std.mem.alignForward(u32, image.width * 4, 16);
             var image_va = image.bo.gpu_va;
-            asahi.cleanToPoC(image.bo.cpu);
+            if (cleaned.add(image)) asahi.cleanToPoC(image.bo.cpu);
             const tiled = image.desc.image.mip_levels > 1;
             const mip_layout = @import("texture.zig").layout(image.width, image.height, image.desc.image.mip_levels);
-            if (tiled or image_stride != image.width * 4) {
+            const staged_va: ?u64 = for (staged[0..staged_count]) |entry| {
+                if (entry.image == image) break entry.va;
+            } else null;
+            if (staged_va) |va| {
+                image_va = va;
+            } else if (tiled or image_stride != image.width * 4) {
                 const upload = try dev.halDevice().createResource(.{ .buffer = .{ .size = if (tiled) mip_layout.size else @as(usize, image_stride) * image.height } });
                 uploads.append(dev.gpa, upload) catch {
                     dev.halDevice().destroyResource(upload);
@@ -275,6 +371,10 @@ fn runPass(dev: *Device, target: *Resource, clear: ?hal.Color, draws: []const Dr
                 } else for (0..image.height) |y| @memcpy(res.bo.cpu[y * image_stride ..][0 .. image.width * 4], image.bo.cpu[y * image.width * 4 ..][0 .. image.width * 4]);
                 asahi.cleanToPoC(res.bo.cpu);
                 image_va = res.bo.gpu_va;
+                if (staged_count < staged.len) {
+                    staged[staged_count] = .{ .image = image, .va = image_va };
+                    staged_count += 1;
+                }
             }
             textureDescriptor(texture_descriptors.cpu[i * 256 + unit * 24 ..], b, image, image_va, image_stride);
             samplerDescriptor(sampler.cpu[i * 128 + (unit + 1) * 8 ..], b);
@@ -332,7 +432,7 @@ fn runPass(dev: *Device, target: *Resource, clear: ?hal.Color, draws: []const Dr
         stream_len += n - 8;
         vs_offset += vertex.len;
         fs_offset += fragment.len;
-        if (draw.vertex) |v| asahi.cleanToPoC(v.bo.cpu);
+        if (draw.vertex) |v| if (cleaned.add(v)) asahi.cleanToPoC(v.bo.cpu);
     }
     put(vdm.cpu, stream_len, 6 << 29);
     stream_len += 4;
@@ -359,10 +459,7 @@ fn runPass(dev: *Device, target: *Resource, clear: ?hal.Color, draws: []const Dr
     if (depth) |d| {
         const bo = depth_bo.?;
         asahi.cleanInvalidateToPoC(bo.cpu);
-        for (0..target.height) |y| for (0..target.width) |x| {
-            const offset = (y * target.width + x) * 4;
-            @memcpy(d.resource.bo.cpu[offset..][0..4], bo.cpu[depthOffset(x, y, depth_width)..][0..4]);
-        };
+        depthFromTiled(d.resource.bo.cpu, bo.cpu, target.width, target.height, depth_width);
         asahi.cleanToPoC(d.resource.bo.cpu);
     }
     if (temporary != null) {
@@ -370,4 +467,36 @@ fn runPass(dev: *Device, target: *Resource, clear: ?hal.Color, draws: []const Dr
         for (0..target.height) |y| @memcpy(target.bo.cpu[y * row ..][0..row], output.bo.cpu[y * stride ..][0..row]);
         asahi.cleanToPoC(target.bo.cpu);
     }
+}
+
+test "depth tiling matches the Morton offset and round trips" {
+    const gpa = std.testing.allocator;
+    const width = 100;
+    const height = 70;
+    const tiled_width = 128;
+    const linear = try gpa.alloc(u8, width * height * 4);
+    defer gpa.free(linear);
+    for (linear, 0..) |*byte, i| byte.* = @truncate((i *% 2654435761) >> 7);
+    const tiled = try gpa.alloc(u8, tiled_width * 128 * 4);
+    defer gpa.free(tiled);
+    @memset(tiled, 0);
+    depthToTiled(tiled, linear, width, height, tiled_width);
+    for ([_][2]usize{ .{ 0, 0 }, .{ 63, 0 }, .{ 64, 1 }, .{ 99, 69 }, .{ 5, 65 } }) |p| {
+        const from = (p[1] * width + p[0]) * 4;
+        try std.testing.expectEqualSlices(u8, linear[from..][0..4], tiled[depthOffset(p[0], p[1], tiled_width)..][0..4]);
+    }
+    const back = try gpa.alloc(u8, linear.len);
+    defer gpa.free(back);
+    depthFromTiled(back, tiled, width, height, tiled_width);
+    try std.testing.expectEqualSlices(u8, linear, back);
+}
+
+test "seen set reports each item once" {
+    var set: SeenSet = .{};
+    var a: u8 = 0;
+    var b: u8 = 0;
+    try std.testing.expect(set.add(&a));
+    try std.testing.expect(!set.add(&a));
+    try std.testing.expect(set.add(&b));
+    try std.testing.expect(!set.add(&b));
 }
