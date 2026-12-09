@@ -10,7 +10,7 @@ pub const Display = @import("platform/surface.zig").Display;
 pub const headless_enabled = build_options.display_headless;
 pub const drm_enabled = builtin.target.os.tag == .linux and build_options.display_drm;
 pub const gbm_enabled = builtin.target.os.tag == .linux and build_options.display_gbm;
-pub const wayland_enabled = builtin.target.os.tag == .linux and build_options.display_wayland;
+pub const wayland_enabled = (builtin.target.os.tag == .linux or builtin.target.os.tag == .macos) and build_options.display_wayland;
 pub const x11_enabled = builtin.target.os.tag == .linux and build_options.display_x11;
 pub const virtio_gpu_enabled = builtin.target.os.tag == .freestanding and build_options.display_virtio_gpu;
 

@@ -70,9 +70,10 @@ pub fn build(b: *std.Build) void {
         display_backends.put(name, {}) catch @panic("OOM");
     }
     const linux_host = target.result.os.tag == .linux and !target.result.abi.isAndroid();
-    if (!linux_host and (display_backends.contains("drm") or display_backends.contains("gbm") or
-        display_backends.contains("wayland") or display_backends.contains("x11")))
-        @panic("drm, gbm, wayland, and x11 display backends require a non-Android Linux target");
+    if (!linux_host and (display_backends.contains("drm") or display_backends.contains("gbm") or display_backends.contains("x11")))
+        @panic("drm, gbm, and x11 display backends require a non-Android Linux target");
+    if (target.result.os.tag != .linux and target.result.os.tag != .macos and display_backends.contains("wayland"))
+        @panic("the wayland display backend requires a Linux or macOS target");
     if (target.result.os.tag != .freestanding and display_backends.contains("virtio_gpu"))
         @panic("the virtio_gpu display backend requires a freestanding target");
     const enable_headless = display_backends.contains("headless");

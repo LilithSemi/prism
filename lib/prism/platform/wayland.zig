@@ -3,6 +3,7 @@
 //! bgra8_unorm so the present blit writes correct bytes directly. No sockets at comptime.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const hal = @import("../hal.zig");
 const platform = @import("../platform.zig");
 const prism_log = @import("../log.zig");
@@ -422,6 +423,7 @@ pub fn create(
 /// from wp_drm_lease_device_v1 if linux-dmabuf is missing (e.g. COSMIC on NVIDIA).
 /// Opens its own short-lived connection. Returns null if the compositor names no device.
 pub fn preferredDevice(gpa: std.mem.Allocator, io: std.Io, socket_path: []const u8) ?u64 {
+    if (builtin.os.tag != .linux) return null;
     var conn = client.connect(gpa, io, socket_path) catch return null;
     defer conn.deinit();
 
