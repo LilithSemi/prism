@@ -42,6 +42,8 @@ pub const Resource = struct {
     /// mapResource can hand back a normal row-major image. Owned by the resource.
     /// Freed on destroy. width*height*4 bytes.
     linear_copy: ?[]u8 = null,
+    /// Device `write_gen` when `linear_copy` was last filled from the tiled surface.
+    mapped_gen: ?u64 = null,
     /// Lazily-allocated CACHED scratch holding a bulk sequential copy of the tiled
     /// (block-linear) GPU surface, so the per-pixel de-swizzle gather reads cached
     /// memory instead of uncached/write-combined VRAM (the live-present hot path).

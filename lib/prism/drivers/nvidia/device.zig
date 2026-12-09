@@ -73,6 +73,8 @@ pub const Device = struct {
     /// across frames and grown as needed.
     ce: ?*@import("ce.zig").CopyEngine = null,
     detile_buf: ?GpuBuf = null,
+    /// Counts submits. A resource whose `mapped_gen` equals it has no GPU writes since its last map.
+    write_gen: u64 = 0,
     /// Retired shader heaps awaiting free. A destroyed pipeline's shader heap is not freed
     /// immediately: the GPU channel retains SET_PIPELINE_PROGRAM_ADDRESS pointing at it, and a
     /// speculative shader prefetch during the idle window between submits reads that VA, so
@@ -108,6 +110,7 @@ pub const Device = struct {
         // path / deinit dereferences it (segfault at 0xaa..aa).
         self.ce = null;
         self.detile_buf = null;
+        self.write_gen = 0;
         self.retired_heaps = .empty;
         self.occlusion_buf = null;
         self.tf_ctx = null;
@@ -562,7 +565,11 @@ pub const Device = struct {
             if (r.linear_copy == null or r.linear_copy.?.len < lin_len) {
                 if (r.linear_copy) |lc| self.gpa.free(lc);
                 r.linear_copy = self.gpa.alloc(u8, lin_len) catch return error.OutOfMemory;
+                r.mapped_gen = null;
             }
+            if (r.mapped_gen == self.write_gen) return r.linear_copy.?;
+            r.mapped_gen = self.write_gen;
+            errdefer r.mapped_gen = null;
             // GPU detile via the copy engine, exactly as `readbackPresent` does and
             // for the same reason it says there: the CE reads the tiled RT at GPU
             // bandwidth and writes a pitch-linear copy into CACHED sysmem, so the CPU
@@ -584,22 +591,10 @@ pub const Device = struct {
                     const sb = buf.bytes;
                     const count = @as(usize, r.width) * r.height;
                     const dst = r.linear_copy.?;
-                    if (r.format == .rgba8_unorm or r.format == .rgba8_srgb) {
-                        // buf is the engine's [B,G,R,A]; an rgba8_unorm consumer wants
-                        // [R,G,B,A]. One pass over cached memory, which is the cheap
-                        // part: the expensive part was reading VRAM at all.
-                        var i: usize = 0;
-                        while (i < count) : (i += 1) {
-                            const so = i * 4;
-                            dst[so + 0] = sb[so + 2];
-                            dst[so + 1] = sb[so + 1];
-                            dst[so + 2] = sb[so + 0];
-                            dst[so + 3] = sb[so + 3];
-                        }
-                    } else {
-                        // bgra8_unorm already matches the engine's byte order.
-                        @memcpy(dst[0 .. count * 4], sb[0 .. count * 4]);
-                    }
+                    // buf is the engine's [B,G,R,A]. An rgba8_unorm consumer wants
+                    // [R,G,B,A]. A bgra8_unorm consumer matches and gets a plain copy.
+                    const swap = r.format == .rgba8_unorm or r.format == .rgba8_srgb;
+                    convert32(dst[0 .. count * 4], sb[0 .. count * 4], if (swap) .rgba_swap else .bgra_straight);
                     return dst;
                 } else |_| {}
             }
@@ -655,6 +650,10 @@ pub const Device = struct {
         }
         const src = r.bl_scratch.?;
         @memcpy(src[0..tiled_len], src_raw[0..tiled_len]);
+        if (bpp == 4 and mode != .float_straight) {
+            detile32(src, dst, dst_stride, r.width, r.height, mode);
+            return;
+        }
 
         const GOB_W: u32 = 64; // 64 bytes wide
         const GOB_H: u32 = 8; // 8 rows
@@ -791,6 +790,7 @@ pub const Device = struct {
         const r: *Resource = @ptrCast(@alignCast(resource));
         if (!r.block_linear) return;
         const lc = r.linear_copy orelse return;
+        r.mapped_gen = null;
         const bpp = @import("resource.zig").colorTargetBpp(r.format);
         const mode: DeswizzleOut = if (bpp != 4) .float_straight else if (r.format == .rgba8_unorm or r.format == .rgba8_srgb) .rgba_swap else .bgra_straight;
         self.reswizzleBlockLinear(r, lc, @as(usize, r.width) * bpp, mode, bpp) catch {};
@@ -819,18 +819,10 @@ pub const Device = struct {
                 const src_pitch: usize = @as(usize, r.width) * 4;
                 var y: u32 = 0;
                 while (y < r.height) : (y += 1) {
-                    var di = @as(usize, y) * dst_stride;
-                    var so = @as(usize, y) * src_pitch;
-                    var x: u32 = 0;
+                    const di = @as(usize, y) * dst_stride;
+                    const so = @as(usize, y) * src_pitch;
                     // buf is [B,G,R,A] verbatim VRAM bytes. Emit [B,G,R,0xff] (XRGB).
-                    while (x < r.width) : (x += 1) {
-                        dst[di + 0] = sb[so + 0];
-                        dst[di + 1] = sb[so + 1];
-                        dst[di + 2] = sb[so + 2];
-                        dst[di + 3] = 0xff;
-                        di += 4;
-                        so += 4;
-                    }
+                    convert32(dst[di..][0..src_pitch], sb[so..][0..src_pitch], .present_bgrx);
                 }
                 return;
             } else |_| {
@@ -1147,6 +1139,119 @@ pub const Device = struct {
         .deinit = &deinit,
     };
 };
+
+const Lane = @Vector(16, u8);
+const swap_lane: @Vector(16, i32) = .{ 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15 };
+const alpha_lane: Lane = .{ 0, 0, 0, 0xff, 0, 0, 0, 0xff, 0, 0, 0, 0xff, 0, 0, 0, 0xff };
+
+fn convertLane(v: Lane, mode: Device.DeswizzleOut) Lane {
+    return switch (mode) {
+        .rgba_swap => @shuffle(u8, v, undefined, swap_lane),
+        .present_bgrx => v | alpha_lane,
+        .bgra_straight, .float_straight => v,
+    };
+}
+
+fn convertPixel(px: [4]u8, mode: Device.DeswizzleOut) [4]u8 {
+    return switch (mode) {
+        .rgba_swap => .{ px[2], px[1], px[0], px[3] },
+        .present_bgrx => .{ px[0], px[1], px[2], 0xff },
+        .bgra_straight, .float_straight => px,
+    };
+}
+
+/// Convert packed 32-bit pixels from the engine byte order [B,G,R,A] into `mode`.
+/// `dst` and `src` have the same length, a multiple of 4.
+fn convert32(dst: []u8, src: []const u8, mode: Device.DeswizzleOut) void {
+    if (mode == .bgra_straight or mode == .float_straight) return @memcpy(dst, src);
+    var i: usize = 0;
+    while (i + 16 <= src.len) : (i += 16) {
+        dst[i..][0..16].* = convertLane(src[i..][0..16].*, mode);
+    }
+    while (i < src.len) : (i += 4) dst[i..][0..4].* = convertPixel(src[i..][0..4].*, mode);
+}
+
+/// De-tile a block-linear 32-bit color surface (64 byte GOB, 8 rows, 16 GOB high blocks)
+/// into the row-major `dst`. Each 16 byte run of 4 pixels sits at a fixed offset inside
+/// its GOB, so one vector load and store moves it. `src` holds the whole tiled surface.
+fn detile32(src: []const u8, dst: []u8, dst_stride: usize, width: u32, height: u32, mode: Device.DeswizzleOut) void {
+    const block_bytes: usize = 64 * 8 * 16;
+    const gobs_per_row = std.mem.alignForward(u32, width * 4, 64) / 64;
+    const seg_off = [4]usize{ 0, 64, 256, 320 };
+    const full = width / 4;
+    var y: u32 = 0;
+    while (y < height) : (y += 1) {
+        const yb = y % 8;
+        const y_base: usize = @as(usize, y / 128) * gobs_per_row * block_bytes +
+            @as(usize, (y / 8) % 16) * 512 + (yb / 4) * 128 + (yb % 4) * 16;
+        const row = dst[@as(usize, y) * dst_stride ..];
+        var seg: usize = 0;
+        while (seg < full) : (seg += 1) {
+            const off = y_base + (seg / 4) * block_bytes + seg_off[seg % 4];
+            row[seg * 16 ..][0..16].* = convertLane(src[off..][0..16].*, mode);
+        }
+        var x: usize = full * 4;
+        while (x < width) : (x += 1) {
+            const off = y_base + (x / 16) * block_bytes + seg_off[(x / 4) % 4] + (x % 4) * 4;
+            row[x * 4 ..][0..4].* = convertPixel(src[off..][0..4].*, mode);
+        }
+    }
+}
+
+test "detile32 matches the per-pixel GOB math on random data" {
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    const rand = prng.random();
+    const gpa = std.testing.allocator;
+    const sizes = [_][2]u32{ .{ 1, 1 }, .{ 3, 5 }, .{ 16, 8 }, .{ 17, 9 }, .{ 63, 129 }, .{ 100, 130 }, .{ 256, 128 }, .{ 333, 257 }, .{ 800, 600 } };
+    const modes = [_]Device.DeswizzleOut{ .rgba_swap, .bgra_straight, .present_bgrx };
+    for (sizes) |sz| {
+        const w = sz[0];
+        const h = sz[1];
+        const tiled_len = @as(usize, std.mem.alignForward(u32, w * 4, 64)) * std.mem.alignForward(u32, h, 128);
+        const src = try gpa.alloc(u8, tiled_len);
+        defer gpa.free(src);
+        rand.bytes(src);
+        const want = try gpa.alloc(u8, @as(usize, w) * h * 4);
+        defer gpa.free(want);
+        const got = try gpa.alloc(u8, want.len);
+        defer gpa.free(got);
+        for (modes) |mode| {
+            for (0..h) |y| for (0..w) |x| {
+                const off = refPixelOffset(w, @intCast(x), @intCast(y));
+                want[(y * w + x) * 4 ..][0..4].* = convertPixel(src[off..][0..4].*, mode);
+            };
+            @memset(got, 0);
+            detile32(src, got, @as(usize, w) * 4, w, h, mode);
+            try std.testing.expectEqualSlices(u8, want, got);
+        }
+    }
+}
+
+test "convert32 handles lengths that are not a multiple of 16" {
+    var src: [52]u8 = undefined;
+    for (&src, 0..) |*b, i| b.* = @truncate(i * 7 + 1);
+    var dst: [52]u8 = undefined;
+    convert32(&dst, &src, .rgba_swap);
+    for (0..13) |i| {
+        try std.testing.expectEqual(src[i * 4 + 2], dst[i * 4 + 0]);
+        try std.testing.expectEqual(src[i * 4 + 0], dst[i * 4 + 2]);
+        try std.testing.expectEqual(src[i * 4 + 3], dst[i * 4 + 3]);
+    }
+    convert32(&dst, &src, .present_bgrx);
+    for (0..13) |i| try std.testing.expectEqual(@as(u8, 0xff), dst[i * 4 + 3]);
+}
+
+/// Byte offset of pixel (x, y) in a block-linear 32-bit surface, one pixel at a time.
+fn refPixelOffset(width: u32, x: u32, y: u32) usize {
+    const gobs_per_row = std.mem.alignForward(u32, width * 4, 64) / 64;
+    const xb = (x * 4) % 64;
+    const gob_col = (x * 4) / 64;
+    const intra_x = (xb / 32) * 256 + ((xb % 32) / 16) * 64 + (xb % 16);
+    const gob_row = y / 8;
+    const yb = y % 8;
+    return @as(usize, gob_row / 16) * gobs_per_row * 8192 + @as(usize, gob_row % 16) * 512 +
+        (yb / 4) * 128 + (yb % 4) * 16 + @as(usize, gob_col) * 8192 + intra_x;
+}
 
 // Pull the SPIR-V compute + graphics paths' GPU-gated tests into the driver's
 // test set.
@@ -1497,4 +1602,36 @@ test "nvidia copyRows reproduces a tightly-packed image (pure, no GPU)" {
     @memset(&dst, 0);
     Device.copyRows(&dst, &src, h, stride, stride);
     try testing.expectEqualSlices(u8, &src, &dst);
+}
+
+test "nvidia mapResource (CE path) matches the CPU de-swizzle for rgba8 and bgra8 (skips without a GPU)" {
+    const gpa = std.testing.allocator;
+    const dev = Device.create(gpa, std.testing.io) catch return error.SkipZigTest;
+    defer dev.deinit();
+    const self: *Device = @ptrCast(@alignCast(dev.ptr));
+    const W: u32 = 333;
+    const H: u32 = 211;
+    inline for (.{ hal.Format.rgba8_unorm, hal.Format.bgra8_unorm }) |fmt| {
+        const rt = try dev.createResource(.{ .image = .{ .width = W, .height = H, .format = fmt, .usage = .{ .render_target = true } } });
+        defer dev.destroyResource(rt);
+        const r: *Resource = @ptrCast(@alignCast(rt));
+        {
+            const ctx = try dev.createContext();
+            defer ctx.deinit();
+            const cb = try ctx.beginCommands();
+            defer cb.deinit();
+            try cb.setRenderTarget(rt);
+            try cb.clear(.{ .r = 0.25, .g = 0.5, .b = 0.75, .a = 1 });
+            try ctx.submit(cb);
+        }
+        const mapped = try dev.mapResource(rt);
+        const ref = try gpa.alloc(u8, mapped.len);
+        defer gpa.free(ref);
+        const mode: Device.DeswizzleOut = if (fmt == .rgba8_unorm) .rgba_swap else .bgra_straight;
+        try self.deswizzleBlockLinear(r, ref, @as(usize, W) * 4, mode, 4);
+        try std.testing.expectEqualSlices(u8, ref, mapped);
+        // No submit in between: the cached copy comes back unchanged.
+        try std.testing.expectEqual(mapped.ptr, (try dev.mapResource(rt)).ptr);
+        try std.testing.expectEqualSlices(u8, ref, try dev.mapResource(rt));
+    }
 }

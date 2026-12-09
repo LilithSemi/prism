@@ -814,6 +814,7 @@ pub const Context = struct {
     fn submit(ptr: *anyopaque, cb: hal.CommandBuffer) hal.Error!void {
         const self: *Context = @ptrCast(@alignCast(ptr));
         const buf: *CommandBuffer = @ptrCast(@alignCast(cb.ptr));
+        self.dev.write_gen +%= 1;
 
         // Free shader heaps retired since the last submit. The prior submit has fenced (GPU is
         // idle past any shader reference) and this submit rebinds the shader before any draw, so
