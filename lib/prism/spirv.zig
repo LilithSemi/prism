@@ -31,6 +31,12 @@ pub const Error = error{InvalidSpirv} || std.mem.Allocator.Error || spirv.lower.
 /// column-major UBO matrices. Matrix SSA construction and column extraction are
 /// expanded into vectors before lowering; storage retains its declared stride.
 pub fn parseSpirv(gpa: std.mem.Allocator, code: []const u8) Error!Function {
+    return parseSpirvFor(gpa, code, .{});
+}
+
+/// `parseSpirv` with the lowering choices in `opts`. A GPU path that samples through a
+/// hardware handle sets `descriptor_lod = false` so the shader never reads the descriptor.
+pub fn parseSpirvFor(gpa: std.mem.Allocator, code: []const u8, opts: spirv.LowerOptions) Error!Function {
     if (code.len == 0 or code.len % 4 != 0) return error.InvalidSpirv;
     // SPIR-V is a u32 word stream. Copy into an aligned buffer (the incoming
     // byte slice may be unaligned, e.g. a sub-slice of a larger blob).
@@ -49,7 +55,7 @@ pub fn parseSpirv(gpa: std.mem.Allocator, code: []const u8) Error!Function {
     defer gpa.free(normalized);
     const matrices = try @import("spirv_matrix.zig").expand(gpa, normalized);
     defer gpa.free(matrices);
-    return spirv.lowerModule(gpa, matrices);
+    return spirv.lowerModuleFor(gpa, matrices, opts);
 }
 
 // GL bottom-left origin vs. Vulkan top-left: GLES content renders upside-down without

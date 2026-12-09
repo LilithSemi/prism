@@ -326,7 +326,7 @@ pub const CompiledSass = struct { code: []u32, reg_count: u32, writes_depth: boo
 /// (e.g. the glmark2 desktop blur) allocates more than a tight blit. A register count
 /// below the shader's usage faults the SM with Xid 13 "Out Of Range Register".
 pub fn compileToSassRegs(gpa: std.mem.Allocator, code: []const u8, stage: isel.Stage) !CompiledSass {
-    var func = try spirv.parseSpirv(gpa, code);
+    var func = try spirv.parseSpirvFor(gpa, code, .{ .descriptor_lod = false });
     defer func.deinit();
     var kernel = try isel.compileShader(gpa, &func, stage, isel.nvidia_abi);
     defer kernel.deinit(gpa);
@@ -1679,6 +1679,69 @@ test "ORACLE-PERDRAW-UBO: draws in ONE submit each read their OWN bound UBO on t
     };
     try check.run(gpa, nv);
     try check.run(gpa, sw_dev);
+}
+
+test "ORACLE-UBO-SPILL: draws whose uniform snapshots exceed the ring in ONE submit each keep their own on the NVIDIA GPU (skips without a GPU)" {
+    const gpa = std.testing.allocator;
+    const dev = NvDevice.create(gpa, std.testing.io) catch return error.SkipZigTest;
+    defer dev.deinit();
+    const W: u32 = 128;
+    const H: u32 = 128;
+
+    var vs_b = try buildVertexSpirv(gpa);
+    defer vs_b.deinit(gpa);
+    var ps_b = try buildUboColorFragmentSpirv(gpa);
+    defer ps_b.deinit(gpa);
+    const vs = try dev.createShaderModule(.{ .stage = .vertex, .code = std.mem.sliceAsBytes(vs_b.words.items) });
+    defer dev.destroyShaderModule(vs);
+    const ps = try dev.createShaderModule(.{ .stage = .fragment, .code = std.mem.sliceAsBytes(ps_b.words.items) });
+    defer dev.destroyShaderModule(ps);
+    const attrs = [_]hal.VertexAttribute{.{ .location = 0, .format = .rgba8_unorm, .offset = 0 }};
+    const pipe = try dev.createPipeline(.{ .vertex = vs, .fragment = ps, .vertex_layout = .{ .stride = 16, .attributes = &attrs }, .color_format = .bgra8_unorm });
+    defer dev.destroyPipeline(pipe);
+
+    // Four 100 KiB uniform buffers: the snapshots of the first three alone pass the 256 KiB ring.
+    const colors = [4][4]f32{ .{ 0, 1, 0, 1 }, .{ 1, 0, 0, 1 }, .{ 0, 0, 1, 1 }, .{ 1, 1, 0, 1 } };
+    var ubos: [4]*hal.Resource = undefined;
+    var vbs: [4]*hal.Resource = undefined;
+    for (0..4) |i| {
+        ubos[i] = try dev.createResource(.{ .buffer = .{ .size = 100 * 1024, .usage = .{ .uniform = true } } });
+        gpumem.writeFloats(try dev.mapResource(ubos[i]), &colors[i]);
+        vbs[i] = try dev.createResource(.{ .buffer = .{ .size = 48, .usage = .{ .vertex = true } } });
+        const cx: f32 = -0.75 + 0.5 * @as(f32, @floatFromInt(i));
+        gpumem.writeFloats(try dev.mapResource(vbs[i]), &[_]f32{ cx, 0.6, 0, 1, cx - 0.2, -0.6, 0, 1, cx + 0.2, -0.6, 0, 1 });
+    }
+    defer for (0..4) |i| {
+        dev.destroyResource(ubos[i]);
+        dev.destroyResource(vbs[i]);
+    };
+    const rt = try dev.createResource(.{ .image = .{ .width = W, .height = H, .format = .bgra8_unorm, .usage = .{ .render_target = true } } });
+    defer dev.destroyResource(rt);
+    const ctx = try dev.createContext();
+    defer ctx.deinit();
+    {
+        const cb = try ctx.beginCommands();
+        defer cb.deinit();
+        try cb.setRenderTarget(rt);
+        try cb.clear(.{ .r = 0.125, .g = 0.125, .b = 0.125, .a = 1 });
+        try cb.bindPipeline(pipe);
+        for (0..4) |i| {
+            try cb.bindUniformBuffer(0, ubos[i]);
+            try cb.bindVertexBuffer(vbs[i]);
+            try cb.draw(3, 0);
+        }
+        ctx.submit(cb) catch return error.SkipZigTest;
+    }
+    const fb = std.mem.bytesAsSlice(u32, try dev.mapResource(rt));
+    for (0..4) |i| {
+        const px = fb[70 * W + 16 + 32 * @as(u32, @intCast(i))];
+        const r: u8 = @truncate(px >> 16);
+        const g: u8 = @truncate(px >> 8);
+        const b: u8 = @truncate(px);
+        try std.testing.expectEqual(colors[i][0] > 0.5, r > 200);
+        try std.testing.expectEqual(colors[i][1] > 0.5, g > 200);
+        try std.testing.expectEqual(colors[i][2] > 0.5, b > 200);
+    }
 }
 
 test "ORACLE-MULTIPIPELINE: two pipelines in ONE submit each render with their own state on the NVIDIA GPU (skips without a GPU)" {
@@ -7300,4 +7363,54 @@ test "DROP-ORACLE: the REAL glmark2 build HORSE mesh renders with NO interior dr
     // passes the fixed state with margin and fires if the nvidia draw path stops honoring
     // the pipeline's back-face cull (re-introducing the whole-triangle drops).
     try std.testing.expect(worst_holes <= 8);
+}
+
+test "a sampled texture reads only the bindless handle, never the descriptor as memory" {
+    const glsl = @import("../../glsl.zig");
+    const gpa = std.testing.allocator;
+    const fs_bytes = try glsl.compileForStage(gpa,
+        \\precision mediump float;
+        \\uniform sampler2D uTex;
+        \\varying vec2 vUV;
+        \\void main() { gl_FragColor = texture2D(uTex, vUV); }
+    , .fragment);
+    defer gpa.free(fs_bytes);
+    const sass = try compileToSassRegs(gpa, fs_bytes, .fragment);
+    defer gpa.free(sass.code);
+    const text = try @import("vulcan-target").nvidia.disasm.format(gpa, sass.code);
+    defer gpa.free(text);
+    try std.testing.expect(std.mem.indexOf(u8, text, " LDG ") == null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "TEX ") != null);
+}
+
+test "texture sample operands sit on aligned registers whatever the register watermark" {
+    const glsl = @import("../../glsl.zig");
+    const gpa = std.testing.allocator;
+    const schedule = @import("vulcan-target").nvidia.schedule;
+    const srcs = [_][]const u8{
+        \\precision mediump float;
+        \\uniform vec4 uColor;
+        \\uniform sampler2D uTex;
+        \\varying vec3 vNormal;
+        \\varying vec3 vWorld;
+        \\varying vec2 vUv;
+        \\void main() {
+        \\    vec3 tex = texture2D(uTex, vUv).rgb;
+        \\    vec3 lit = uColor.rgb * tex;
+        \\    gl_FragColor = vec4(vNormal * 0.5 + 0.5, 1.0);
+        \\}
+        ,
+        \\precision mediump float;
+        \\uniform sampler2D uTex;
+        \\varying vec2 vUV;
+        \\void main() { gl_FragColor = texture2D(uTex, vUV); }
+    };
+    for (srcs) |src| {
+        const code = try glsl.compileForStage(gpa, src, .fragment);
+        defer gpa.free(code);
+        const sass = try compileToSassRegs(gpa, code, .fragment);
+        defer gpa.free(sass.code);
+        const insts = std.mem.bytesAsSlice([4]u32, std.mem.sliceAsBytes(sass.code));
+        try std.testing.expectEqual(@as(?schedule.EncodingFault, null), schedule.findEncodingFault(insts, sass.reg_count));
+    }
 }
