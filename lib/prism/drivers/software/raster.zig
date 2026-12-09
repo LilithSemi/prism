@@ -1,5 +1,6 @@
 const std = @import("std");
 const hal = @import("../../hal.zig");
+const srgb = @import("../../srgb.zig");
 const spirv_jit = @import("spirv_jit.zig");
 const pipeline = @import("pipeline.zig");
 const sampler = @import("sampler.zig");
@@ -61,20 +62,6 @@ inline fn unorm8(v: f32) u8 {
     return @intFromFloat(@round(std.math.clamp(v, 0.0, 1.0) * 255.0));
 }
 
-/// Encode a linear channel to sRGB and quantize to u8 (the sRGB transfer function). Used when
-/// writing to an rgba8_srgb render target: the shader's linear color is stored sRGB-encoded so the
-/// presented / sampled image is gamma-correct (alpha stays linear, per the GL sRGB rule).
-inline fn linearToSrgb8(c: f32) u8 {
-    const x = std.math.clamp(c, 0.0, 1.0);
-    const s = if (x <= 0.0031308) x * 12.92 else 1.055 * std.math.pow(f32, x, 1.0 / 2.4) - 0.055;
-    return @intFromFloat(@round(s * 255.0));
-}
-/// Decode an sRGB u8 channel to linear (the inverse transfer function). Used when reading an
-/// rgba8_srgb target back for blending. GL blends sRGB framebuffers in linear space then re-encodes.
-inline fn srgbToLinearF(b: u8) f32 {
-    const x = @as(f32, @floatFromInt(b)) / 255.0;
-    return if (x <= 0.04045) x / 12.92 else std.math.pow(f32, (x + 0.055) / 1.055, 2.4);
-}
 
 /// Pack `color` (RGBA, each lane a shader value) into one pixel at byte offset `off`
 /// of `pixels`, per `fmt`. Channels the format lacks are dropped. Missing source
@@ -87,9 +74,9 @@ pub fn packPixel(pixels: []u8, off: usize, fmt: hal.Format, color: F32x4) void {
         },
         // sRGB render target: encode the linear shader color to sRGB on write (alpha linear).
         .rgba8_srgb => {
-            pixels[off + 0] = linearToSrgb8(color[0]);
-            pixels[off + 1] = linearToSrgb8(color[1]);
-            pixels[off + 2] = linearToSrgb8(color[2]);
+            pixels[off + 0] = srgb.fromLinear(color[0]);
+            pixels[off + 1] = srgb.fromLinear(color[1]);
+            pixels[off + 2] = srgb.fromLinear(color[2]);
             pixels[off + 3] = unorm8(color[3]);
         },
         .bgra8_unorm => {
@@ -145,9 +132,9 @@ pub fn unpackPixel(pixels: []const u8, off: usize, fmt: hal.Format) F32x4 {
         },
         // sRGB target read back (for blending / MSAA resolve): decode to LINEAR (alpha linear).
         .rgba8_srgb => F32x4{
-            srgbToLinearF(pixels[off + 0]),
-            srgbToLinearF(pixels[off + 1]),
-            srgbToLinearF(pixels[off + 2]),
+            srgb.toLinear(pixels[off + 0]),
+            srgb.toLinear(pixels[off + 1]),
+            srgb.toLinear(pixels[off + 2]),
             @as(f32, @floatFromInt(pixels[off + 3])) / 255.0,
         },
         .r8_unorm => F32x4{ @as(f32, @floatFromInt(pixels[off])) / 255.0, 0, 0, 1 },

@@ -11,6 +11,7 @@ const threed = nvidia.threed;
 const gfx = nvidia.graphics;
 const sdk = nvidia.sdk;
 const platform = @import("../../platform.zig");
+const srgb = @import("../../srgb.zig");
 
 // Root-table-1 byte offset for UBO base addresses and texture handles. Must match
 // vulcan encode.graphics_ubo_cb_base (the shader reads them from c[25] = HW root table 1).
@@ -1187,6 +1188,22 @@ pub const Context = struct {
         return;
     }
 
+    /// Average `px` into one texel. An sRGB target averages R, G and B in linear space and
+    /// encodes the result. Alpha is always averaged directly.
+    fn resolveRgba8(px: []const [4]u8, srgb_target: bool) [4]u8 {
+        var acc = [4]f32{ 0, 0, 0, 0 };
+        for (px) |p| for (0..4) |k| {
+            acc[k] += if (srgb_target and k < 3) srgb.toLinear(p[k]) else @floatFromInt(p[k]);
+        };
+        const inv: f32 = 1.0 / @as(f32, @floatFromInt(px.len));
+        var out: [4]u8 = undefined;
+        for (0..4) |k| {
+            const avg = acc[k] * inv;
+            out[k] = if (srgb_target and k < 3) srgb.fromLinear(avg) else @intFromFloat(@round(avg));
+        }
+        return out;
+    }
+
     /// Box-downsample the supersampled `src` (block-linear, rendered at ssScale*WxH) into the
     /// single-sample `dst` (block-linear WxH). Reuses graphics.blColorPixelOffset for both
     /// surfaces' GOB addressing (byte-identical to the de-swizzle/present paths).
@@ -1228,7 +1245,21 @@ pub const Context = struct {
         while (oy < h) : (oy += 1) {
             var ox: u32 = 0;
             while (ox < w) : (ox += 1) {
-                if (bpp == 4) {
+                if (bpp == 4 and src.format == .rgba8_srgb) {
+                    var px: [4][4]u8 = undefined;
+                    var m: usize = 0;
+                    var j: u32 = 0;
+                    while (j < sy) : (j += 1) {
+                        var i: u32 = 0;
+                        while (i < sx) : (i += 1) {
+                            const so = nvidia.graphics.blColorPixelOffset(ox * sx + i, oy * sy + j, rw);
+                            px[m] = sb[so..][0..4].*;
+                            m += 1;
+                        }
+                    }
+                    const dof = nvidia.graphics.blColorPixelOffset(ox, oy, w);
+                    db[dof..][0..4].* = resolveRgba8(px[0..m], true);
+                } else if (bpp == 4) {
                     // rgba8 fast path: integer box-average (byte-identical to the pre-float code).
                     var acc = [4]u32{ 0, 0, 0, 0 };
                     var j: u32 = 0;
@@ -3397,4 +3428,24 @@ test "nvidia presents a rendered framebuffer to a surface (skips without a GPU)"
     const px = std.mem.bytesAsSlice(u32, (try psurf.currentBuffer()).bytes);
     try std.testing.expectEqual(@as(u32, 0xff00ff00), px[(H / 2) * W + W / 2]); // green A8R8G8B8
     try std.testing.expectEqual(@as(u32, 0xff00ff00), px[0]);
+}
+
+test "resolveRgba8: sRGB averages in linear space, unorm averages bytes" {
+    const block = [4][4]u8{ .{ 0, 0, 0, 0 }, .{ 255, 255, 255, 255 }, .{ 0, 0, 0, 0 }, .{ 255, 255, 255, 255 } };
+    const s = Context.resolveRgba8(&block, true);
+    for (s[0..3]) |c| try std.testing.expect(@abs(@as(i32, c) - 188) <= 1);
+    try std.testing.expect(s[3] == 127 or s[3] == 128);
+    const u = Context.resolveRgba8(&block, false);
+    for (u) |c| try std.testing.expect(c == 127 or c == 128);
+}
+
+test "resolveRgba8: equal samples stay unchanged" {
+    const px = [4][4]u8{ .{ 10, 99, 200, 77 }, .{ 10, 99, 200, 77 }, .{ 10, 99, 200, 77 }, .{ 10, 99, 200, 77 } };
+    try std.testing.expectEqual([4]u8{ 10, 99, 200, 77 }, Context.resolveRgba8(&px, true));
+    try std.testing.expectEqual([4]u8{ 10, 99, 200, 77 }, Context.resolveRgba8(&px, false));
+}
+
+test "resolveRgba8: sRGB alpha is a plain average" {
+    const px = [2][4]u8{ .{ 50, 50, 50, 0 }, .{ 50, 50, 50, 100 } };
+    try std.testing.expectEqual(@as(u8, 50), Context.resolveRgba8(&px, true)[3]);
 }

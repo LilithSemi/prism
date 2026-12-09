@@ -5,6 +5,7 @@
 //! supplies the concrete sampler, just as a GPU backend would emit a TEX from the same op.
 
 const std = @import("std");
+const srgb = @import("../../srgb.zig");
 
 /// The `req_lod` value the vulcan reader passes for an implicit 2D sample (`texture()`), signalling the
 /// sampler to use the rasterizer-computed `desc.implicit_lod` instead. An absurd magnitude no real
@@ -43,15 +44,6 @@ pub const TexFormat = enum(u32) {
         };
     }
 };
-
-/// sRGB electro-optical transfer function: decode one 8-bit sRGB-encoded channel to a
-/// linear [0,1] float (the standard IEC 61966-2-1 curve). Applied to R/G/B of an sRGB
-/// texture on sample so linear filtering + lighting are correct. Alpha stays linear.
-fn srgbToLinear(u8v: u8) f32 {
-    const s = @as(f32, @floatFromInt(u8v)) / 255.0;
-    if (s <= 0.04045) return s / 12.92;
-    return std.math.pow(f32, (s + 0.055) / 1.055, 2.4);
-}
 
 /// The maximum mip levels a TexDesc tracks (a 2D texture's chain down to 1x1: 16 covers
 /// up to 32768 px). The base level is index 0.
@@ -276,9 +268,9 @@ fn texel(desc: *const TexDesc, level: u32, lw: u32, x: u32, y: u32, out: *[4]f32
             out[c] = @as(f32, @floatFromInt(p[off + c])) / 255.0;
         },
         .rgba8_srgb => {
-            out[0] = srgbToLinear(p[off + 0]);
-            out[1] = srgbToLinear(p[off + 1]);
-            out[2] = srgbToLinear(p[off + 2]);
+            out[0] = srgb.toLinear(p[off + 0]);
+            out[1] = srgb.toLinear(p[off + 1]);
+            out[2] = srgb.toLinear(p[off + 2]);
             out[3] = @as(f32, @floatFromInt(p[off + 3])) / 255.0; // alpha is linear
         },
         .rgba16_float => inline for (0..4) |c| {
