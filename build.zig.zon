@@ -9,8 +9,8 @@
             .hash = "xml-0.2.0-ZTbP35N4AgCLKY1YU0TFz0pRvLiGWnEWAoO6Ugjk-RRE",
         },
         .wayland = .{
-            .url = "git+https://git.lilithsemi.com/LilithSemi/wayland.zig#372fc60aaf2c4e8b833a307c8993a61687a7b870",
-            .hash = "wayland-0.1.0-J5KKzzOhBgD0IcX3ZyRDIqNS5wedY6WKyXP0tyDtIM4L",
+            .url = "git+https://git.lilithsemi.com/LilithSemi/wayland.zig#9c4ef244c41c6e92650128bbe1e16111226acf57",
+            .hash = "wayland-0.1.0-J5KKz_miBgBRhZ2RKhBj858unXO1XK2FSsGHYqEDR8qY",
         },
         .x11 = .{
             .url = "git+https://git.lilithsemi.com/LilithSemi/x11.zig#8b6554333962f66634b488f2d65acf4b3147ad62",
@@ -25,8 +25,8 @@
             .hash = "asahi-0.1.0-pewgrkU9BQDAWLlCdh3xp616UHNuyq5b7u6ykk66YGCo",
         },
         .vulcan = .{
-            .url = "git+https://git.lilithsemi.com/LilithSemi/vulcan#922026880c4935fa7acef3a6b937162b93f2bcf1",
-            .hash = "vulcan-0.0.0-d6EfZGo_4gCd2shCMPHcyVMqGJQ1BCV1Y27OvPG6zOPE",
+            .url = "git+https://git.lilithsemi.com/LilithSemi/vulcan#fb47f769dfbd8d36a5b540d41753402c97892483",
+            .hash = "vulcan-0.0.0-d6EfZK5Q4gAmDEhFsvFz4WimMhvM4SDCakTVY3uO6hHa",
         },
         .drm = .{
             .url = "git+https://git.lilithsemi.com/LilithSemi/drm.zig#2052f9db78f1ceddc7fd378aaf464467adcd3ee8",
