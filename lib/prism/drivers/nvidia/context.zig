@@ -3,6 +3,7 @@ const gpumem = @import("gpumem.zig");
 const nvidia = @import("nvidia");
 const hal = @import("../../hal.zig");
 const Resource = @import("resource.zig").Resource;
+const TexSlots = @import("tex_slots.zig").TexSlots;
 const Pipeline = @import("pipeline.zig").Pipeline;
 const NvDevice = @import("device.zig").Device;
 const nverr = @import("device.zig").nverr;
@@ -96,6 +97,9 @@ const TexBinding = struct {
     compare_enable: bool = false, // GL_TEXTURE_COMPARE_MODE -> TSC DEPTH_COMPARE (sampler2DShadow)
     compare_op: hal.CompareOp = .less_or_equal, // GL_TEXTURE_COMPARE_FUNC -> TSC DEPTH_COMPARE_FUNC
 };
+
+/// Slots in each of the TIC and TSC pools, null slot included.
+const tex_pool_slots = 1024;
 
 fn mapMipFilter(m: hal.MipFilter) gfx.TexMipFilter {
     return switch (m) {
@@ -328,14 +332,11 @@ pub const Context = struct {
     // TEX handle. Built per-submit from the bound textures.
     tic_pool: NvDevice.GpuBuf,
     tsc_pool: NvDevice.GpuBuf,
-    // Next free TIC/TSC pool slot for THIS command buffer. Reset to 1 (slot 0 is the
-    // null descriptor) at beginCommands, then handed out one-per-texture-bind by
-    // emitDrawState. Keying the slot by binding index instead collides when two
-    // different textures share a binding within one submit (e.g. the glyph atlas and
-    // an image both at sampler binding 2): the second CPU-written TIC clobbers the
-    // first, and since the pool is read at GPU-execution time the earlier draw samples
-    // the wrong texture. A monotonic per-CB slot keeps every bound texture distinct.
-    tic_next: u32 = 1,
+    // TIC/TSC pool slots of THIS command buffer, reset at beginCommands (slot 0 is the
+    // null descriptor). One slot per distinct image and sampler state, so two textures
+    // at one binding never share a slot. The GPU reads the pool at execution time, so a
+    // shared slot would make the earlier draw sample the later texture.
+    tex_slots: TexSlots(TexBinding, tex_pool_slots) = .{},
     queue: nvidia.Queue,
     // CPU mapping of the USERMODE doorbell page. The doorbell lives in a limited
     // hardware aperture. Unmapped in deinit. Leaking it exhausts the aperture and
@@ -433,12 +434,12 @@ pub const Context = struct {
         errdefer dev.freeGpu(self.cb0);
         self.tls = try dev.allocGpu(.vram, 0x200000); // shader-local memory
         errdefer dev.freeGpu(self.tls);
-        // TIC + TSC pools (one 4 KB page each holds 128 32-byte descriptors). nvk
-        // allocates these in VRAM. The texture units read them through the bound pool
-        // address. CPU-mapped so the draw path can write the descriptors.
-        self.tic_pool = try dev.allocGpu(.vram, 0x1000);
+        // TIC + TSC pools, 32 bytes per descriptor. nvk allocates these in VRAM. The
+        // texture units read them through the bound pool address. CPU-mapped so the draw
+        // path can write the descriptors. The bindless handle holds a 12-bit TSC index.
+        self.tic_pool = try dev.allocGpu(.vram, tex_pool_slots * 32);
         errdefer dev.freeGpu(self.tic_pool);
-        self.tsc_pool = try dev.allocGpu(.vram, 0x1000);
+        self.tsc_pool = try dev.allocGpu(.vram, tex_pool_slots * 32);
         errdefer dev.freeGpu(self.tsc_pool);
         // Descriptor index 0 is the NULL descriptor: a TEX whose bindless handle is 0 reads it.
         // initDrawState zeroes CB0, so a shader that samples a sampler with NO bound texture
@@ -512,7 +513,7 @@ pub const Context = struct {
         cb.freeSnapshots();
         cb.cmds.clearRetainingCapacity();
         // Fresh command buffer: hand out TIC/TSC pool slots from 1 again (0 = null).
-        self.tic_next = 1;
+        self.tex_slots.reset();
         self.cb_busy = true;
         return .{ .ptr = cb, .vtable = &CommandBuffer.vtable };
     }
@@ -598,16 +599,12 @@ pub const Context = struct {
             const idx: u32 = @intCast(binding);
             const img = tb.image;
             self.uploadTexture(img);
-            // Hand out a UNIQUE pool slot per bound texture in this command buffer, rather
-            // than keying by the binding index. Two textures sharing a binding across draws
-            // in one submit (glyph atlas + image, both at sampler binding 2) would otherwise
-            // write the SAME slot; the second CPU write clobbers the first, and the pool is
-            // read at GPU-execution time, so the earlier draw samples the later texture.
-            // The bindless handle (loaded into CB0 at the binding's offset, in-stream and
-            // thus correctly ordered per draw) points at this unique slot. Slot 0 is null;
-            // clamp at the 128-entry pool capacity (frames use only a few textures).
-            const desc_idx: u32 = self.tic_next;
-            if (self.tic_next < 127) self.tic_next += 1;
+            // The slot belongs to the image plus its view and sampler state, not to the
+            // binding index or the draw. The same texture bound again reuses its slot.
+            // A full pool fails the submit, because a shared slot would sample wrongly.
+            var key = tb;
+            key.binding = 0;
+            const desc_idx = try self.tex_slots.slotFor(key);
             if (desc_idx > max_tex_idx) max_tex_idx = desc_idx;
             const max_mip: u32 = if (img.mip_levels > 1) img.mip_levels - 1 else 0;
             // A cubemap is bound as a 6-face-wide 2D atlas (faces side by side, width = 6*face_w). The

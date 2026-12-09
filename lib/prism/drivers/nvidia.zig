@@ -36,3 +36,7 @@ test "nvidia driver exposes its name and a real device path" {
         dev.deinit();
     }
 }
+
+test {
+    _ = @import("nvidia/tex_slots.zig");
+}
