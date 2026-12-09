@@ -33,8 +33,8 @@
             .hash = "gbm-0.1.0-B1lS4nmjAAB1fnJhFqPZ7yQnJ8bKmsncGL0qYshwb6Lm",
         },
         .nvidia = .{
-            .url = "git+https://git.lilithsemi.com/LilithSemi/nvidia.zig#ff7ad6a666330fb4b443d5f4f80650775b05f3ae",
-            .hash = "nvidia-0.1.0-nX_09-4lDADLwx4FzpYXuK9fR1DzW7LVj8Egkrl9kXLm",
+            .url = "git+https://git.lilithsemi.com/LilithSemi/nvidia.zig#e4623288a7b559152fc8014fd7f987e0ae9e048b",
+            .hash = "nvidia-0.1.0-nX_09y0pDACHe1yagaJaDbJRC_e8hzR8qH-D5rLt8w92",
         },
         .darwin = .{
             .url = "git+https://git.lilithsemi.com/LilithSemi/darwin.zig#f5f0424ac18a8b65bc64581226ea5968d8c1783c",
@@ -49,8 +49,8 @@
             .hash = "N-V-__8AAFOXiQJm2niapwlfcDuQxKKSbS6BJkr-Yud5uZGS",
         },
         .mali = .{
-            .url = "git+https://git.lilithsemi.com/LilithSemi/mali.zig#235fd1a705ab6ef36b1ba627a737e2a4cf3a95b6",
-            .hash = "mali-0.1.0-t-dIGYnWAgCo8d1jT5Cv-yTrKxRgQVxmzyki8UqTivZN",
+            .url = "git+https://git.lilithsemi.com/LilithSemi/mali.zig#6f249df3e3f8d7ce2c74c2b71a4888e7c0bec2b6",
+            .hash = "mali-0.1.0-t-dIGT32AgAzZ4VpaUR-tagdtJ2LVWtEVOhqbR_27Dyb",
         },
     },
     .paths = .{
