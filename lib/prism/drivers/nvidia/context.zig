@@ -353,11 +353,15 @@ pub const Context = struct {
     /// (recorded now, executed at submit and read by the shader even later). Two
     /// consecutive draws sharing that one Resource would both sample the last-written value.
     /// submit() copies each draw's record-time snapshot into a fresh region of this ring
-    /// (bump cursor, wraps at the end) so each draw's shader LDGs its own copy. Each region
-    /// is written once per wrap cycle and never overwritten while an in-flight draw reads it.
-    /// Lazily allocated. Freed in deinit.
+    /// (bump cursor) so each draw's shader LDGs its own copy. A region is never reused
+    /// inside one submit: when the ring is full, `ubo_spill` takes another chunk. The
+    /// next submit starts with the GPU idle, so it resets the cursor and, after a spill,
+    /// grows the ring to the size that submit needed. Lazily allocated. Freed in deinit.
     ubo_ring: ?NvDevice.GpuBuf = null,
     ubo_ring_off: u64 = 0,
+    ubo_ring_size: u64 = UBO_RING_SIZE,
+    ubo_spill: std.ArrayListUnmanaged(NvDevice.GpuBuf) = .empty,
+    ubo_submit_bytes: u64 = 0,
     /// Lazy dummy 64x64 color RT for the transform-feedback capture draw: threed.begin needs a bound
     /// color surface even when the rasterizer is disabled (stream-out only). Never read/written.
     tf_dummy_rt: ?NvDevice.GpuBuf = null,
@@ -379,9 +383,10 @@ pub const Context = struct {
     draw_state_static_inited: bool = false,
 
     const FENCE: u32 = 0xC0DE;
-    /// UBO snapshot ring size. Default-block UBOs are small, under 1 KB. 256 KB at 256 B min stride
-    /// gives ~1024 in-flight draw slots before the cursor wraps back onto long-completed submits.
+    /// Smallest UBO snapshot ring. A submit that needs more takes spill chunks, and the next
+    /// submit grows the ring to fit.
     const UBO_RING_SIZE: u64 = 256 * 1024;
+    const UBO_RING_MAX: u64 = 64 * 1024 * 1024;
 
     /// Get-or-create the internal Z24S8 stencil ZETA sized to at least `w`x`h` (reallocated
     /// when a larger target appears). Returns its GPU VA.
@@ -407,6 +412,9 @@ pub const Context = struct {
         self.stencil_zeta_h = 0;
         self.ubo_ring = null;
         self.ubo_ring_off = 0;
+        self.ubo_ring_size = UBO_RING_SIZE;
+        self.ubo_spill = .empty;
+        self.ubo_submit_bytes = 0;
         self.tf_dummy_rt = null;
         self.zpass_cleared = false;
         self.cb_pool = null;
@@ -685,15 +693,40 @@ pub const Context = struct {
     fn snapshotUbo(self: *Context, snap: []const u8) ?u64 {
         if (snap.len == 0) return null;
         if (self.ubo_ring == null) {
-            self.ubo_ring = self.dev.allocGpu(.system_wc, UBO_RING_SIZE) catch return null;
+            self.ubo_ring = self.dev.allocGpu(.system_wc, self.ubo_ring_size) catch return null;
         }
-        const ring = self.ubo_ring.?;
-        if (snap.len > ring.bytes.len) return null;
+        var ring = if (self.ubo_spill.items.len != 0) self.ubo_spill.items[self.ubo_spill.items.len - 1] else self.ubo_ring.?;
         var off = std.mem.alignForward(u64, self.ubo_ring_off, 256);
-        if (off + snap.len > ring.bytes.len) off = 0;
+        if (off + snap.len > ring.bytes.len) {
+            const size = @max(self.ubo_ring_size, std.mem.alignForward(u64, snap.len, 256));
+            const chunk = self.dev.allocGpu(.system_wc, size) catch return null;
+            self.ubo_spill.append(self.dev.gpa, chunk) catch {
+                self.dev.freeGpu(chunk);
+                return null;
+            };
+            ring = chunk;
+            off = 0;
+        }
         gpumem.writeBytes(ring.bytes[@intCast(off)..], snap);
         self.ubo_ring_off = off + snap.len;
+        self.ubo_submit_bytes += std.mem.alignForward(u64, snap.len, 256);
         return ring.va + off;
+    }
+
+    /// Start a submit with an empty ring. The GPU is idle here, so no earlier region is in use.
+    /// After a submit that spilled, one ring replaces the chunks, sized to what that submit
+    /// needed, so a steady frame allocates nothing.
+    fn resetUboRing(self: *Context) void {
+        if (self.ubo_spill.items.len != 0) {
+            for (self.ubo_spill.items) |chunk| self.dev.freeGpu(chunk);
+            self.ubo_spill.clearRetainingCapacity();
+            if (self.ubo_ring) |ring| self.dev.freeGpu(ring);
+            self.ubo_ring = null;
+            const wanted = std.math.ceilPowerOfTwo(u64, self.ubo_submit_bytes) catch UBO_RING_MAX;
+            self.ubo_ring_size = std.math.clamp(wanted, UBO_RING_SIZE, UBO_RING_MAX);
+        }
+        self.ubo_ring_off = 0;
+        self.ubo_submit_bytes = 0;
     }
 
     /// Lazily allocate the 64x64 dummy color RT for the TF capture draw (see the field doc).
@@ -788,6 +821,7 @@ pub const Context = struct {
         // idle past any shader reference) and this submit rebinds the shader before any draw, so
         // retired VAs are unmapped only once nothing references them (the Xid 31 GCC prefetch fix).
         self.dev.flushRetired();
+        self.resetUboRing();
 
         // Replay the records into a 3D-engine method stream. Two paths share the
         // same begin/fence framing: a bare clear, and a shaded draw (which needs
@@ -1442,6 +1476,8 @@ pub const Context = struct {
         if (self.stencil_zeta) |z| dev.freeGpu(z);
         if (self.tf_dummy_rt) |r| dev.freeGpu(r);
         if (self.ubo_ring) |r| dev.freeGpu(r);
+        for (self.ubo_spill.items) |chunk| dev.freeGpu(chunk);
+        self.ubo_spill.deinit(dev.gpa);
         // Truly free the pooled command buffer (clear owner so its deinit frees rather than resets).
         if (self.cb_pool) |cb| {
             cb.owner = null;
