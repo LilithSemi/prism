@@ -104,21 +104,9 @@ pub fn build(b: *std.Build) void {
     var xproto_module: ?*std.Build.Module = null;
     if (enable_x11) {
         const x11_dep = b.dependency("x11", .{ .target = target, .optimize = optimize });
-        const xcbproto_dep = b.dependency("xcbproto", .{});
-
-        // Generate the core X11 protocol bindings from xcbproto. This block is
-        // deliberately conditional: x11-gen-host is absent from non-X11 builds.
-        const xproto_gen = b.addRunArtifact(x11_dep.artifact("x11-gen-host"));
-        xproto_gen.addFileArg(xcbproto_dep.path("src/xproto.xml"));
-        const xproto = b.createModule(.{
-            .root_source_file = xproto_gen.addOutputFileArg("xproto.zig"),
-            .target = target,
-            .optimize = optimize,
-        });
         const x11 = x11_dep.module("x11");
-        xproto.addImport("x11", x11);
         x11_module = x11;
-        xproto_module = xproto;
+        xproto_module = x11_dep.module("xproto");
     }
 
     const nvidia_dep = b.dependency("nvidia", .{ .target = target, .optimize = optimize });

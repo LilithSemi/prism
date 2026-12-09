@@ -13,12 +13,8 @@
             .hash = "wayland-0.1.0-J5KKz_miBgBRhZ2RKhBj858unXO1XK2FSsGHYqEDR8qY",
         },
         .x11 = .{
-            .url = "git+https://git.lilithsemi.com/LilithSemi/x11.zig#8b6554333962f66634b488f2d65acf4b3147ad62",
-            .hash = "x11-0.1.0-dfzXOzYCEgDApwVIit0r8x8oUdvi3kpBt86gYwNBm-9S",
-        },
-        .xcbproto = .{
-            .url = "https://gitlab.com/freedesktop-sdk/mirrors/freedesktop/xorg/proto/xcbproto/-/archive/xcb-proto-1.17.0/xcbproto-xcb-proto-1.17.0.tar.gz",
-            .hash = "N-V-__8AAFnMDACdXT5YIakLgEMFZ-K7ZICgB18p8xKobHjk",
+            .url = "git+https://git.lilithsemi.com/LilithSemi/x11.zig#99c3a73729be0faf6e106dfce5b6e6dbfff6247f",
+            .hash = "x11-0.1.0-dfzXOz0CEgDoBVyiUoZ4xMeGS3s6YHW6OD87S1Te_YGA",
         },
         .asahi = .{
             .url = "git+https://git.lilithsemi.com/LilithSemi/asahi.zig#54872fd99187b2febc32ae9f93ee78b6ea972ca8",
