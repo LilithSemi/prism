@@ -618,3 +618,69 @@ test "apple GPU blends against tile color and preserves it across submissions" {
     try std.testing.expect(pixel[2] >= 63 and pixel[2] <= 65);
     try std.testing.expectEqual(@as(u8, 128), pixel[3]);
 }
+
+test "apple native compiler accepts a fragment shader with a constant-trip light loop" {
+    const gpa = std.testing.allocator;
+    const code = try glsl.compileForStage(gpa,
+        \\precision mediump float;
+        \\uniform vec4 uAmbient;
+        \\uniform vec4 uLightPos[8];
+        \\uniform vec4 uLightColor[8];
+        \\varying vec3 vWorld;
+        \\varying vec3 vNormal;
+        \\void main() {
+        \\    vec3 n = normalize(vNormal);
+        \\    vec3 light = uAmbient.rgb;
+        \\    for (int i = 0; i < 8; i++) {
+        \\        vec3 d = uLightPos[i].xyz - vWorld;
+        \\        float d2 = dot(d, d);
+        \\        float facing = max(dot(n, d), 0.0) * inversesqrt(max(d2, 1e-8));
+        \\        float k = facing / (1.0 + d2);
+        \\        light += uLightColor[i].rgb * k;
+        \\    }
+        \\    gl_FragColor = vec4(light, 1.0);
+        \\}
+    , .fragment);
+    defer gpa.free(code);
+    _ = try @import("graphics.zig").compile(gpa, code, .fragment, .{ .stride = 0, .attributes = &.{} }, .rgba8_unorm);
+}
+
+test "apple native compiler accepts the full lambert shader with texture, light loop and fog" {
+    const gpa = std.testing.allocator;
+    const code = try glsl.compileForStage(gpa,
+        \\precision mediump float;
+        \\uniform vec4 uColor;
+        \\uniform vec4 uEmissive;
+        \\uniform vec4 uAmbient;
+        \\uniform vec4 uCamera;
+        \\uniform vec4 uFogColor;
+        \\uniform vec4 uFog;
+        \\uniform vec4 uLightPos[8];
+        \\uniform vec4 uLightColor[8];
+        \\varying vec3 vWorld;
+        \\varying vec3 vNormal;
+        \\varying vec2 vUv;
+        \\uniform sampler2D uTex;
+        \\void main() {
+        \\    vec3 tex = texture2D(uTex, vUv).rgb;
+        \\    vec3 n = normalize(vNormal);
+        \\    vec3 light = uAmbient.rgb;
+        \\    for (int i = 0; i < 8; i++) {
+        \\        vec3 d = uLightPos[i].xyz - vWorld;
+        \\        float d2 = dot(d, d);
+        \\        float facing = max(dot(n, d), 0.0) * inversesqrt(max(d2, 1e-8));
+        \\        float r = uLightPos[i].w;
+        \\        float x2 = d2 / max(r * r, 1e-8);
+        \\        float window = clamp(1.0 - x2 * x2, 0.0, 1.0);
+        \\        float att = mix(1.0, window * window / (1.0 + d2), uLightColor[i].w);
+        \\        float k = facing * att;
+        \\        light += uLightColor[i].rgb * k;
+        \\    }
+        \\    vec3 lit = uColor.rgb * tex * light + uEmissive.rgb;
+        \\    float f = clamp((length(vWorld - uCamera.xyz) - uFog.x) / (uFog.y - uFog.x), 0.0, 1.0) * uFog.z;
+        \\    gl_FragColor = vec4(mix(lit, uFogColor.rgb, f), 1.0);
+        \\}
+    , .fragment);
+    defer gpa.free(code);
+    _ = try @import("graphics.zig").compile(gpa, code, .fragment, .{ .stride = 0, .attributes = &.{} }, .rgba8_unorm);
+}
