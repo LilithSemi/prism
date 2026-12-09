@@ -7414,3 +7414,69 @@ test "texture sample operands sit on aligned registers whatever the register wat
         try std.testing.expectEqual(@as(?schedule.EncodingFault, null), schedule.findEncodingFault(insts, sass.reg_count));
     }
 }
+
+/// Draw one target-covering triangle of constant `color` over a `clear` background into a
+/// 4x4 target of `format`, and return the center pixel as the four bytes the mapping gives.
+fn runCover(gpa: std.mem.Allocator, dev: hal.Device, format: hal.Format, clear: hal.Color, color: [4]f32, blend: hal.BlendState) ![4]u8 {
+    var vs_b = try buildVertexSpirv(gpa);
+    defer vs_b.deinit(gpa);
+    var ps_b = try buildFragmentSpirv(gpa, color);
+    defer ps_b.deinit(gpa);
+    const rt = try dev.createResource(.{ .image = .{ .width = 4, .height = 4, .format = format, .usage = .{ .render_target = true } } });
+    defer dev.destroyResource(rt);
+    const vs = try dev.createShaderModule(.{ .stage = .vertex, .code = std.mem.sliceAsBytes(vs_b.words.items) });
+    defer dev.destroyShaderModule(vs);
+    const ps = try dev.createShaderModule(.{ .stage = .fragment, .code = std.mem.sliceAsBytes(ps_b.words.items) });
+    defer dev.destroyShaderModule(ps);
+    const vbuf = try dev.createResource(.{ .buffer = .{ .size = 3 * 16, .usage = .{ .vertex = true } } });
+    defer dev.destroyResource(vbuf);
+    const verts = [_]f32{ -1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1 };
+    gpumem.writeFloats(try dev.mapResource(vbuf), &verts);
+    const attrs = [_]hal.VertexAttribute{.{ .location = 0, .format = .rgba8_unorm, .offset = 0 }};
+    const pipe = try dev.createPipeline(.{ .vertex = vs, .fragment = ps, .vertex_layout = .{ .stride = 16, .attributes = &attrs }, .color_format = format, .blend = blend });
+    defer dev.destroyPipeline(pipe);
+    const ctx = try dev.createContext();
+    defer ctx.deinit();
+    {
+        const cb = try ctx.beginCommands();
+        defer cb.deinit();
+        try cb.setRenderTarget(rt);
+        try cb.clear(clear);
+        try cb.bindPipeline(pipe);
+        try cb.bindVertexBuffer(vbuf);
+        try cb.draw(3, 0);
+        try ctx.submit(cb);
+    }
+    const bytes = try dev.mapResource(rt);
+    return bytes[(2 * 4 + 2) * 4 ..][0..4].*;
+}
+
+test "ORACLE-SRGB-RT: an rgba8_srgb target encodes linear output on write, rgba8_unorm does not (skips without a GPU)" {
+    const gpa = std.testing.allocator;
+    const dev = NvDevice.create(gpa, std.testing.io) catch return error.SkipZigTest;
+    defer dev.deinit();
+    const black = hal.Color{ .r = 0, .g = 0, .b = 0, .a = 1 };
+    const off = hal.BlendState{};
+
+    const srgb_half = try runCover(gpa, dev, .rgba8_srgb, black, .{ 0.5, 0.5, 0.5, 1 }, off);
+    const unorm_half = try runCover(gpa, dev, .rgba8_unorm, black, .{ 0.5, 0.5, 0.5, 1 }, off);
+    const srgb_one = try runCover(gpa, dev, .rgba8_srgb, black, .{ 1, 1, 1, 1 }, off);
+    const srgb_zero = try runCover(gpa, dev, .rgba8_srgb, black, .{ 0, 0, 0, 1 }, off);
+    const over = hal.BlendState{
+        .enable = true,
+        .src_color = .src_alpha,
+        .dst_color = .one_minus_src_alpha,
+        .src_alpha = .src_alpha,
+        .dst_alpha = .one_minus_src_alpha,
+    };
+    const srgb_blend = try runCover(gpa, dev, .rgba8_srgb, black, .{ 1, 0, 0, 0.5 }, over);
+    std.debug.print("[ORACLE-SRGB-RT] srgb0.5={any} unorm0.5={any} srgb1={any} srgb0={any} srgb_blend={any}\n", .{ srgb_half, unorm_half, srgb_one, srgb_zero, srgb_blend });
+
+    for (srgb_half[0..3]) |c| try std.testing.expect(@abs(@as(i32, c) - 188) <= 2);
+    try std.testing.expectEqual(@as(u8, 255), srgb_half[3]);
+    for (unorm_half[0..3]) |c| try std.testing.expect(@abs(@as(i32, c) - 128) <= 2);
+    for (srgb_one[0..3]) |c| try std.testing.expectEqual(@as(u8, 255), c);
+    for (srgb_zero[0..3]) |c| try std.testing.expectEqual(@as(u8, 0), c);
+    // Blend in linear space: 0.5 red over black is linear 0.5, which encodes to 188.
+    try std.testing.expect(@abs(@as(i32, srgb_blend[0]) - 188) <= 2);
+}

@@ -584,7 +584,7 @@ pub const Device = struct {
                     const sb = buf.bytes;
                     const count = @as(usize, r.width) * r.height;
                     const dst = r.linear_copy.?;
-                    if (r.format == .rgba8_unorm) {
+                    if (r.format == .rgba8_unorm or r.format == .rgba8_srgb) {
                         // buf is the engine's [B,G,R,A]; an rgba8_unorm consumer wants
                         // [R,G,B,A]. One pass over cached memory, which is the cheap
                         // part: the expensive part was reading VRAM at all.
@@ -606,7 +606,7 @@ pub const Device = struct {
             // A float RT (rgba16f/rgba32f) copies its `bpp` bytes straight (R,G,B,A in order).
             // An rgba8_unorm consumer wants true RGBA (swap the engine's B<->R). A bgra8_unorm
             // consumer matches the engine byte order (straight copy).
-            const mode: DeswizzleOut = if (bpp != 4) .float_straight else if (r.format == .rgba8_unorm) .rgba_swap else .bgra_straight;
+            const mode: DeswizzleOut = if (bpp != 4) .float_straight else if (r.format == .rgba8_unorm or r.format == .rgba8_srgb) .rgba_swap else .bgra_straight;
             try self.deswizzleBlockLinear(r, r.linear_copy.?, @as(usize, r.width) * bpp, mode, bpp);
             return r.linear_copy.?;
         }
@@ -792,7 +792,7 @@ pub const Device = struct {
         if (!r.block_linear) return;
         const lc = r.linear_copy orelse return;
         const bpp = @import("resource.zig").colorTargetBpp(r.format);
-        const mode: DeswizzleOut = if (bpp != 4) .float_straight else if (r.format == .rgba8_unorm) .rgba_swap else .bgra_straight;
+        const mode: DeswizzleOut = if (bpp != 4) .float_straight else if (r.format == .rgba8_unorm or r.format == .rgba8_srgb) .rgba_swap else .bgra_straight;
         self.reswizzleBlockLinear(r, lc, @as(usize, r.width) * bpp, mode, bpp) catch {};
     }
 

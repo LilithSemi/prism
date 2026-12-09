@@ -111,12 +111,17 @@ pub fn ticFormat(fmt: hal.Format) nvidia.graphics.TicFormat {
     };
 }
 
+/// SET_COLOR_TARGET_FORMAT_V for A8RL8GL8BL8: the A8R8G8B8 byte layout, with the ROP encoding
+/// linear shader output to sRGB on write (and decoding the stored value for blending).
+pub const ct_format_a8r8g8b8_srgb: u32 = 0xd0;
+
 /// The SET_COLOR_TARGET_FORMAT_V value for a hal color-target format. Float RTs render at full
-/// precision. Every 8-bit format uses A8R8G8B8 (the historical default).
+/// precision. sRGB targets use the ROP sRGB encode. Every other 8-bit format uses A8R8G8B8.
 pub fn colorTargetFormat(fmt: hal.Format) u32 {
     return switch (fmt) {
         .rgba16_float => nvidia.graphics.CT_FORMAT_RF16_GF16_BF16_AF16,
         .r32g32b32a32_float => nvidia.graphics.CT_FORMAT_RF32_GF32_BF32_AF32,
+        .rgba8_srgb => ct_format_a8r8g8b8_srgb,
         else => nvidia.graphics.CT_FORMAT_A8R8G8B8,
     };
 }
@@ -129,4 +134,11 @@ pub fn colorTargetBpp(fmt: hal.Format) u32 {
         .r32g32b32a32_float => 16,
         else => 4,
     };
+}
+
+test "colorTargetFormat selects the sRGB encode only for rgba8_srgb" {
+    try std.testing.expectEqual(ct_format_a8r8g8b8_srgb, colorTargetFormat(.rgba8_srgb));
+    try std.testing.expectEqual(nvidia.graphics.CT_FORMAT_A8R8G8B8, colorTargetFormat(.rgba8_unorm));
+    try std.testing.expectEqual(nvidia.graphics.CT_FORMAT_A8R8G8B8, colorTargetFormat(.bgra8_unorm));
+    try std.testing.expectEqual(@as(u32, 4), colorTargetBpp(.rgba8_srgb));
 }
