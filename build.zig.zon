@@ -25,20 +25,20 @@
             .hash = "asahi-0.1.0-pewgrkU9BQDAWLlCdh3xp616UHNuyq5b7u6ykk66YGCo",
         },
         .vulcan = .{
-            .url = "git+https://git.lilithsemi.com/LilithSemi/vulcan#6c2cf71d7f900d356dee9916572906badf0b21c2",
-            .hash = "vulcan-0.0.0-d6EfZLGSzwATr4XoE-23K8kfOqxGY6XYiOdswN5S6pyA",
+            .url = "git+https://git.lilithsemi.com/LilithSemi/vulcan#922026880c4935fa7acef3a6b937162b93f2bcf1",
+            .hash = "vulcan-0.0.0-d6EfZGo_4gCd2shCMPHcyVMqGJQ1BCV1Y27OvPG6zOPE",
         },
         .drm = .{
             .url = "git+https://git.lilithsemi.com/LilithSemi/drm.zig#2052f9db78f1ceddc7fd378aaf464467adcd3ee8",
             .hash = "drm-0.1.0-ObSCT5MIAQDFo1jPV8V9pDsBZtveE6ZB1OOxy7ehbr_J",
         },
         .gbm = .{
-            .url = "git+https://git.lilithsemi.com/LilithSemi/gbm.zig#4cec9e1d00057725d13a645f00322a69163f7f5c",
-            .hash = "gbm-0.1.0-B1lS4nmjAAC2cKiFkn8Jiyxv5yyLOu-9HAEUfJb9GPk0",
+            .url = "git+https://git.lilithsemi.com/LilithSemi/gbm.zig#ca086aa6ceb77006abc4a6396ffd744bb6e11a5a",
+            .hash = "gbm-0.1.0-B1lS4nmjAAB1fnJhFqPZ7yQnJ8bKmsncGL0qYshwb6Lm",
         },
         .nvidia = .{
-            .url = "git+https://git.lilithsemi.com/LilithSemi/nvidia.zig#2a25361565fd6d36dec064f10b9afe1a39c8c1dd",
-            .hash = "nvidia-0.1.0-nX_0924XDAAbEEuir_b10GYboLp_epXAeXWo4fl8H6b0",
+            .url = "git+https://git.lilithsemi.com/LilithSemi/nvidia.zig#ff7ad6a666330fb4b443d5f4f80650775b05f3ae",
+            .hash = "nvidia-0.1.0-nX_09-4lDADLwx4FzpYXuK9fR1DzW7LVj8Egkrl9kXLm",
         },
         .darwin = .{
             .url = "git+https://git.lilithsemi.com/LilithSemi/darwin.zig#f5f0424ac18a8b65bc64581226ea5968d8c1783c",
