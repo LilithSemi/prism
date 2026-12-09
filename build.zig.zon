@@ -33,8 +33,8 @@
             .hash = "gbm-0.1.0-B1lS4nmjAAB1fnJhFqPZ7yQnJ8bKmsncGL0qYshwb6Lm",
         },
         .nvidia = .{
-            .url = "git+https://git.lilithsemi.com/LilithSemi/nvidia.zig#e4623288a7b559152fc8014fd7f987e0ae9e048b",
-            .hash = "nvidia-0.1.0-nX_09y0pDACHe1yagaJaDbJRC_e8hzR8qH-D5rLt8w92",
+            .url = "git+https://git.lilithsemi.com/LilithSemi/nvidia.zig#3e80082c7ef1725432021f8f419b984f4e257ded",
+            .hash = "nvidia-0.1.0-nX_099QqDACFU92C5jYzjd7lcIFN7ssM6Xmyr7a_eajq",
         },
         .darwin = .{
             .url = "git+https://git.lilithsemi.com/LilithSemi/darwin.zig#f5f0424ac18a8b65bc64581226ea5968d8c1783c",
