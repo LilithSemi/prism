@@ -28,6 +28,9 @@ const REG_COUNT: u32 = 64;
 /// count must exceed the isel's reg_count. Without it the glmark2 desktop blur (120 GPRs)
 /// faulted with Xid 13 "Out Of Range Register": 120 declared was not enough.
 const REG_HEADROOM: u32 = 16;
+/// The most GPRs one shader can declare. The command processor rejects a larger count with
+/// Xid 69, so a shader near the limit gets no headroom.
+const REG_COUNT_MAX: u32 = 255;
 
 /// A HAL pipeline backed by a real NVIDIA GPU: owns the VS+PS shader modules
 /// (borrowed, not freed here), the vertex layout, and a GPU shader heap holding
@@ -258,7 +261,7 @@ pub const Pipeline = struct {
     /// faults the SM with Xid 13 "Out Of Range Register".
     pub fn regCountFor(self: *const Pipeline, mod: *const ShaderModule) u32 {
         _ = self;
-        return @max(REG_COUNT, mod.reg_count + REG_HEADROOM);
+        return declaredRegisters(mod.reg_count);
     }
 };
 
@@ -366,6 +369,19 @@ fn readsPointCoord(code_bytes: []const u8) bool {
 }
 // gl_FrontFacing (a[0x3fc]) needs no SPH imap: the raster always delivers the facing
 // attribute (NAK marks no imap bit for 0x3fc either), so there is nothing to declare.
+
+/// The register count a shader declares for `used` allocated GPRs: the floor, plus headroom,
+/// capped at what the hardware accepts.
+fn declaredRegisters(used: u32) u32 {
+    return @min(REG_COUNT_MAX, @max(REG_COUNT, used + REG_HEADROOM));
+}
+
+test "the declared register count never passes the hardware limit" {
+    try std.testing.expectEqual(@as(u32, 64), declaredRegisters(8));
+    try std.testing.expectEqual(@as(u32, 136), declaredRegisters(120));
+    try std.testing.expectEqual(@as(u32, 255), declaredRegisters(240));
+    try std.testing.expectEqual(@as(u32, 255), declaredRegisters(256));
+}
 
 test "nvidia shader-heap layout: a large VS never overruns the PS block" {
     // The PS SPH must always start at or after the end of the VS code, and the PS
