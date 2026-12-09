@@ -369,8 +369,8 @@ pub const TextureBinding = struct {
     address_v: AddressMode = .repeat,
     /// Max anisotropy (GL_TEXTURE_MAX_ANISOTROPY_EXT / VkSamplerCreateInfo.maxAnisotropy). 1 = off
     /// (isotropic). >1 samples along the anisotropy axis at a lower LOD so a minified texture on a
-    /// grazing surface stays sharp. The nvidia HW honors it (TSC MAX_ANISOTROPY). The software path
-    /// currently samples isotropically (accepted, a follow-up).
+    /// grazing surface stays sharp. The nvidia and software drivers apply it. A driver without
+    /// anisotropic filtering ignores the value.
     max_anisotropy: f32 = 1,
     /// Mip level range (GL_TEXTURE_BASE_LEVEL / GL_TEXTURE_MAX_LEVEL). Sampling never uses a level
     /// finer than `base_level` nor coarser than `max_level` (clamped to the image's real level count).

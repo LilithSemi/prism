@@ -416,7 +416,7 @@ fn plan(gpa: std.mem.Allocator, buffer: *const CommandBuffer) hal.Error!Work {
         .bind_texture => |binding| {
             const texture: *Resource = @ptrCast(@alignCast(binding.image));
             if (texture.kind != .image or texture.format != .rgba8_unorm or
-                binding.mip_filter != .none or binding.max_anisotropy != 1 or
+                binding.mip_filter != .none or
                 binding.base_level != 0 or binding.lod_bias != 0 or
                 binding.compare_enable)
                 return error.Unsupported;
