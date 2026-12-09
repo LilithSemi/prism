@@ -124,16 +124,16 @@ pub const CopyEngine = struct {
     }
 
     fn waitFence(io: std.Io, semp: *volatile u32) hal.Error!void {
-        var spins: u64 = 0;
+        var spins: u32 = 0;
+        while (spins < 8192) : (spins += 1) {
+            if (semp.* == FENCE) return;
+        }
         const start = std.Io.Clock.now(.awake, io);
         while (true) {
             if (semp.* == FENCE) return;
-            spins += 1;
-            if (spins >= 8192) {
-                std.Io.sleep(io, .fromNanoseconds(50_000), .awake) catch {};
-                const elapsed = start.durationTo(std.Io.Clock.now(.awake, io));
-                if (elapsed.nanoseconds > 5 * std.time.ns_per_s) return error.DeviceLost;
-            }
+            std.Io.sleep(io, .fromNanoseconds(50_000), .awake) catch {};
+            const elapsed = start.durationTo(std.Io.Clock.now(.awake, io));
+            if (elapsed.nanoseconds > 5 * std.time.ns_per_s) return error.DeviceLost;
         }
     }
 

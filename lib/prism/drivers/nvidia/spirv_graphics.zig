@@ -7480,3 +7480,204 @@ test "ORACLE-SRGB-RT: an rgba8_srgb target encodes linear output on write, rgba8
     // Blend in linear space: 0.5 red over black is linear 0.5, which encodes to 188.
     try std.testing.expect(@abs(@as(i32, srgb_blend[0]) - 188) <= 2);
 }
+
+test "ORACLE-STALE-STATE: UBO snapshots follow every write across draws and submits on the NVIDIA GPU (skips without a GPU)" {
+    const gpa = std.testing.allocator;
+    const dev = NvDevice.create(gpa, std.testing.io) catch return error.SkipZigTest;
+    defer dev.deinit();
+    const W: u32 = 128;
+    const H: u32 = 128;
+
+    var vs_b = try buildVertexSpirv(gpa);
+    defer vs_b.deinit(gpa);
+    var ps_b = try buildUboColorFragmentSpirv(gpa);
+    defer ps_b.deinit(gpa);
+    const vs = try dev.createShaderModule(.{ .stage = .vertex, .code = std.mem.sliceAsBytes(vs_b.words.items) });
+    defer dev.destroyShaderModule(vs);
+    const ps = try dev.createShaderModule(.{ .stage = .fragment, .code = std.mem.sliceAsBytes(ps_b.words.items) });
+    defer dev.destroyShaderModule(ps);
+    const attrs = [_]hal.VertexAttribute{.{ .location = 0, .format = .rgba8_unorm, .offset = 0 }};
+    const pipe = try dev.createPipeline(.{ .vertex = vs, .fragment = ps, .vertex_layout = .{ .stride = 16, .attributes = &attrs }, .color_format = .bgra8_unorm });
+    defer dev.destroyPipeline(pipe);
+
+    // Four triangles side by side, one per vertical strip.
+    var verts: [48]f32 = undefined;
+    const centers = [4]f32{ -0.75, -0.25, 0.25, 0.75 };
+    for (centers, 0..) |cx, i| {
+        const t = [12]f32{ cx, 0.6, 0, 1, cx - 0.2, -0.6, 0, 1, cx + 0.2, -0.6, 0, 1 };
+        @memcpy(verts[i * 12 ..][0..12], &t);
+    }
+    const vb = try dev.createResource(.{ .buffer = .{ .size = @sizeOf(@TypeOf(verts)), .usage = .{ .vertex = true } } });
+    defer dev.destroyResource(vb);
+    gpumem.writeFloats(try dev.mapResource(vb), &verts);
+    // Eight floats: the color at offset 0, then bytes the shader never reads.
+    const ubo = try dev.createResource(.{ .buffer = .{ .size = 32, .usage = .{ .uniform = true } } });
+    defer dev.destroyResource(ubo);
+    const rt = try dev.createResource(.{ .image = .{ .width = W, .height = H, .format = .bgra8_unorm, .usage = .{ .render_target = true } } });
+    defer dev.destroyResource(rt);
+    const ctx = try dev.createContext();
+    defer ctx.deinit();
+
+    const Step = struct { first: usize, vals: []const f32 };
+    const play = struct {
+        fn submit(c: hal.Context, d: hal.Device, rt_: *hal.Resource, pl: *hal.Pipeline, u: *hal.Resource, v: *hal.Resource, cur: *[8]f32, steps: []const Step) !void {
+            const cb = try c.beginCommands();
+            defer cb.deinit();
+            try cb.setRenderTarget(rt_);
+            try cb.clear(.{ .r = 0, .g = 0, .b = 0, .a = 1 });
+            try cb.bindPipeline(pl);
+            try cb.bindVertexBuffer(v);
+            var want: [4][3]f32 = undefined;
+            for (steps, 0..) |st, i| {
+                const m = try d.mapResource(u);
+                gpumem.writeFloats(m[st.first * 4 ..], st.vals);
+                @memcpy(cur[st.first..][0..st.vals.len], st.vals);
+                try cb.bindUniformBuffer(0, u);
+                try cb.draw(3, @intCast(i * 3));
+                want[i] = .{ cur[0], cur[1], cur[2] };
+            }
+            c.submit(cb) catch return error.SkipZigTest;
+            const fb = std.mem.bytesAsSlice(u32, try d.mapResource(rt_));
+            for (steps, 0..) |_, i| {
+                const col: u32 = @intFromFloat((centers[i] + 1) / 2 * @as(f32, W));
+                const px = fb[(H / 2) * W + col];
+                const got = [3]u32{ (px >> 16) & 255, (px >> 8) & 255, px & 255 };
+                for (0..3) |k| {
+                    const exp: u32 = if (want[i][k] > 0.5) 255 else 0;
+                    try std.testing.expect(@abs(@as(i32, @intCast(got[k])) - @as(i32, @intCast(exp))) < 4);
+                }
+            }
+        }
+    }.submit;
+    const green = [_]f32{ 0, 1, 0, 1 };
+    const red = [_]f32{ 1, 0, 0, 1 };
+    const blue = [_]f32{ 0, 0, 1, 1 };
+    const g_only = [_]f32{1};
+    const filler = [_]f32{ 0.25, 0.5, 0.75, 1 };
+    var cur: [8]f32 = @splat(0);
+
+    // Submit A: green, red, then green again (equal to the first snapshot), then red.
+    const seq_a = [_]Step{
+        .{ .first = 0, .vals = &green },
+        .{ .first = 0, .vals = &red },
+        .{ .first = 0, .vals = &green },
+        .{ .first = 0, .vals = &red },
+    };
+    try play(ctx, dev, rt, pipe, ubo, vb, &cur, &seq_a);
+    // Submit B: same ring offsets, different bytes, a write to g only, and a write to the unread tail.
+    const seq_b = [_]Step{
+        .{ .first = 0, .vals = &blue },
+        .{ .first = 0, .vals = &blue },
+        .{ .first = 1, .vals = &g_only },
+        .{ .first = 4, .vals = &filler },
+    };
+    try play(ctx, dev, rt, pipe, ubo, vb, &cur, &seq_b);
+    // Submit C: A again, with a write to the unread tail between two draws.
+    const seq_c = [_]Step{
+        .{ .first = 0, .vals = &green },
+        .{ .first = 4, .vals = &filler },
+        .{ .first = 0, .vals = &red },
+        .{ .first = 0, .vals = &green },
+    };
+    try play(ctx, dev, rt, pipe, ubo, vb, &cur, &seq_c);
+    try play(ctx, dev, rt, pipe, ubo, vb, &cur, &seq_a);
+}
+
+test "ORACLE-STALE-STATE: texture descriptors follow image and view changes across draws and submits on the NVIDIA GPU (skips without a GPU)" {
+    const glsl = @import("../../glsl.zig");
+    const gpa = std.testing.allocator;
+    const dev = NvDevice.create(gpa, std.testing.io) catch return error.SkipZigTest;
+    defer dev.deinit();
+    const W: u32 = 128;
+    const H: u32 = 128;
+
+    const vs_src =
+        \\attribute vec2 position;
+        \\attribute vec2 aUV;
+        \\varying vec2 vUV;
+        \\void main() { gl_Position = vec4(position, 0.0, 1.0); vUV = aUV; }
+    ;
+    const fs_src =
+        \\precision mediump float;
+        \\uniform sampler2D uTex;
+        \\varying vec2 vUV;
+        \\void main() { gl_FragColor = texture2D(uTex, vUV); }
+    ;
+    const vs_bytes = try glsl.compileForStage(gpa, vs_src, .vertex);
+    defer gpa.free(vs_bytes);
+    const fs_bytes = try glsl.compileForStage(gpa, fs_src, .fragment);
+    defer gpa.free(fs_bytes);
+    const vs = try dev.createShaderModule(.{ .stage = .vertex, .code = vs_bytes });
+    defer dev.destroyShaderModule(vs);
+    const fs = try dev.createShaderModule(.{ .stage = .fragment, .code = fs_bytes });
+    defer dev.destroyShaderModule(fs);
+    const attrs = [_]hal.VertexAttribute{
+        .{ .location = 0, .format = .r32g32_float, .offset = 0 },
+        .{ .location = 1, .format = .r32g32_float, .offset = 8 },
+    };
+    const pipe = try dev.createPipeline(.{ .vertex = vs, .fragment = fs, .vertex_layout = .{ .stride = 16, .attributes = &attrs }, .color_format = .rgba8_unorm });
+    defer dev.destroyPipeline(pipe);
+
+    var verts: [48]f32 = undefined;
+    const centers = [4]f32{ -0.75, -0.25, 0.25, 0.75 };
+    for (centers, 0..) |cx, i| {
+        const t = [12]f32{ cx, 0.6, 0.5, 0.5, cx - 0.2, -0.6, 0.5, 0.5, cx + 0.2, -0.6, 0.5, 0.5 };
+        @memcpy(verts[i * 12 ..][0..12], &t);
+    }
+    const vb = try dev.createResource(.{ .buffer = .{ .size = @sizeOf(@TypeOf(verts)), .usage = .{ .vertex = true } } });
+    defer dev.destroyResource(vb);
+    gpumem.writeFloats(try dev.mapResource(vb), &verts);
+
+    // Solid 2x2 textures: red and blue (rgba bytes).
+    const red_img = try dev.createResource(.{ .image = .{ .width = 2, .height = 2, .format = .rgba8_unorm, .usage = .{ .sampled = true } } });
+    defer dev.destroyResource(red_img);
+    gpumem.writeWords(try dev.mapResource(red_img), &[_]u32{ 0xff0000ff, 0xff0000ff, 0xff0000ff, 0xff0000ff });
+    const blue_img = try dev.createResource(.{ .image = .{ .width = 2, .height = 2, .format = .rgba8_unorm, .usage = .{ .sampled = true } } });
+    defer dev.destroyResource(blue_img);
+    gpumem.writeWords(try dev.mapResource(blue_img), &[_]u32{ 0xffff0000, 0xffff0000, 0xffff0000, 0xffff0000 });
+    const rt = try dev.createResource(.{ .image = .{ .width = W, .height = H, .format = .rgba8_unorm, .usage = .{ .render_target = true } } });
+    defer dev.destroyResource(rt);
+    const ctx = try dev.createContext();
+    defer ctx.deinit();
+
+    const Color = enum { red, blue };
+    const Step = struct { img: Color, swap_rb: bool = false };
+    const play = struct {
+        fn submit(c: hal.Context, d: hal.Device, rt_: *hal.Resource, pl: *hal.Pipeline, v: *hal.Resource, imgs: [2]*hal.Resource, steps: []const Step) !void {
+            const cb = try c.beginCommands();
+            defer cb.deinit();
+            try cb.setRenderTarget(rt_);
+            try cb.clear(.{ .r = 0, .g = 0, .b = 0, .a = 1 });
+            try cb.bindPipeline(pl);
+            try cb.bindVertexBuffer(v);
+            for (steps, 0..) |st, i| {
+                try cb.bindTexture(.{
+                    .binding = 2,
+                    .image = imgs[@backingInt(st.img)],
+                    .filter = .nearest,
+                    .address_u = .clamp_to_edge,
+                    .address_v = .clamp_to_edge,
+                    .swizzle = if (st.swap_rb) .{ .b, .g, .r, .a } else .{ .r, .g, .b, .a },
+                });
+                try cb.draw(3, @intCast(i * 3));
+            }
+            c.submit(cb) catch return error.SkipZigTest;
+            const fb = std.mem.bytesAsSlice(u32, try d.mapResource(rt_));
+            for (steps, 0..) |st, i| {
+                const col: u32 = @intFromFloat((centers[i] + 1) / 2 * @as(f32, W));
+                const px = fb[(H / 2) * W + col];
+                const red_seen = (px & 255) > 200;
+                const blue_seen = ((px >> 16) & 255) > 200;
+                const want_red = (st.img == .red) != st.swap_rb;
+                try std.testing.expect(red_seen == want_red);
+                try std.testing.expect(blue_seen == !want_red);
+            }
+        }
+    }.submit;
+    const imgs = [2]*hal.Resource{ red_img, blue_img };
+    // Same slot numbers hold different textures from one submit to the next.
+    try play(ctx, dev, rt, pipe, vb, imgs, &.{ .{ .img = .red }, .{ .img = .blue }, .{ .img = .red }, .{ .img = .blue, .swap_rb = true } });
+    try play(ctx, dev, rt, pipe, vb, imgs, &.{ .{ .img = .blue }, .{ .img = .red }, .{ .img = .red, .swap_rb = true }, .{ .img = .red } });
+    try play(ctx, dev, rt, pipe, vb, imgs, &.{ .{ .img = .red, .swap_rb = true }, .{ .img = .red }, .{ .img = .blue }, .{ .img = .blue } });
+    try play(ctx, dev, rt, pipe, vb, imgs, &.{ .{ .img = .red }, .{ .img = .blue }, .{ .img = .red }, .{ .img = .blue, .swap_rb = true } });
+}

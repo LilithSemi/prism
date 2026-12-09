@@ -99,6 +99,20 @@ const TexBinding = struct {
     compare_op: hal.CompareOp = .less_or_equal, // GL_TEXTURE_COMPARE_FUNC -> TSC DEPTH_COMPARE_FUNC
 };
 
+/// Every input of a slot's TIC and TSC words.
+const DescKey = struct {
+    tb: TexBinding,
+    gpu_va: u64,
+    width: u32,
+    height: u32,
+    format: hal.Format,
+    mip_levels: u8,
+    depth: u32,
+    is_cube: bool,
+    is_array: bool,
+    bgra: bool,
+};
+
 /// Slots in each of the TIC and TSC pools, null slot included.
 const tex_pool_slots = 1024;
 
@@ -338,6 +352,8 @@ pub const Context = struct {
     // at one binding never share a slot. The GPU reads the pool at execution time, so a
     // shared slot would make the earlier draw sample the later texture.
     tex_slots: TexSlots(TexBinding, tex_pool_slots) = .{},
+    /// The inputs of the TIC and TSC words each pool slot holds. A slot with equal inputs is not rebuilt.
+    desc_keys: [tex_pool_slots]?DescKey = undefined,
     queue: nvidia.Queue,
     // CPU mapping of the USERMODE doorbell page. The doorbell lives in a limited
     // hardware aperture. Unmapped in deinit. Leaking it exhausts the aperture and
@@ -361,6 +377,8 @@ pub const Context = struct {
     /// grows the ring to the size that submit needed. Lazily allocated. Freed in deinit.
     ubo_ring: ?NvDevice.GpuBuf = null,
     ubo_ring_off: u64 = 0,
+    /// CPU copy of the whole `ubo_ring`. A snapshot equal to its region here is not written again.
+    ubo_shadow: []u8 = &.{},
     ubo_ring_size: u64 = UBO_RING_SIZE,
     ubo_spill: std.ArrayListUnmanaged(NvDevice.GpuBuf) = .empty,
     ubo_submit_bytes: u64 = 0,
@@ -414,6 +432,8 @@ pub const Context = struct {
         self.stencil_zeta_h = 0;
         self.ubo_ring = null;
         self.ubo_ring_off = 0;
+        self.ubo_shadow = &.{};
+        @memset(&self.desc_keys, null);
         self.ubo_ring_size = UBO_RING_SIZE;
         self.ubo_spill = .empty;
         self.ubo_submit_bytes = 0;
@@ -535,55 +555,58 @@ pub const Context = struct {
         tex_bind: []const ?TexBinding,
         depth_present: bool,
         stencil_zeta: bool,
+        pipe_state: bool,
     ) hal.Error!void {
-        // Depth test (per pipeline). The ZETA surface was bound once for the pass.
-        if (depth_present) {
-            if (p.depth.test_enable) gfx.setDepthTest(s, p.depthFunc(), p.depth.write_enable);
-            // gl_FragDepth (depth-replace): force late-Z + unbounded ZCULL when the FS writes
-            // its own depth, else the ROP does early-Z with the interpolated z (paint order).
-            gfx.setDepthReplace(s, p.ps.writes_depth);
-            // Depth bias (glPolygonOffset): emitted per-pipeline (a disable resets a prior
-            // pipeline's bias). Only meaningful with the depth test, but harmless otherwise.
-            gfx.setDepthBias(s, p.depth.bias_enable, p.depth.bias_constant, p.depth.bias_slope, p.depth.bias_clamp);
-        }
-        // Stencil test (per pipeline). Two shapes: stencil-only (no depth attachment) and
-        // combined depth+stencil (a depth ZETA + a separate S8 stencil plane both bound).
-        if (stencil_zeta and p.stencil.test_enable) {
-            // Only force depth OFF for the stencil-only path (a bound ZETA with no depth test
-            // would otherwise run against unset depth state). For combined depth+stencil, the
-            // depth test was just enabled above and must stay. Disabling it here made green
-            // overwrite red (no depth) in the combined oracle.
-            if (!depth_present) gfx.setDepthDisabled(s);
-            if (p.stencil_back) |b| {
-                // Two-sided: front methods = `stencil`, back methods = `stencil_back`.
-                gfx.setStencilTestTwoSided(
-                    s,
-                    p.stencilFunc(),
-                    Pipeline.nvStencilOp(p.stencil.fail_op),
-                    Pipeline.nvStencilOp(p.stencil.depth_fail_op),
-                    Pipeline.nvStencilOp(p.stencil.pass_op),
-                    p.stencil.reference,
-                    p.stencil.compare_mask,
-                    p.stencil.write_mask,
-                    Pipeline.nvCompare(b.compare_op),
-                    Pipeline.nvStencilOp(b.fail_op),
-                    Pipeline.nvStencilOp(b.depth_fail_op),
-                    Pipeline.nvStencilOp(b.pass_op),
-                    b.reference,
-                    b.compare_mask,
-                    b.write_mask,
-                );
-            } else {
-                gfx.setStencilTest(
-                    s,
-                    p.stencilFunc(),
-                    Pipeline.nvStencilOp(p.stencil.fail_op),
-                    Pipeline.nvStencilOp(p.stencil.depth_fail_op),
-                    Pipeline.nvStencilOp(p.stencil.pass_op),
-                    p.stencil.reference,
-                    p.stencil.compare_mask,
-                    p.stencil.write_mask,
-                );
+        if (pipe_state) {
+            // Depth test (per pipeline). The ZETA surface was bound once for the pass.
+            if (depth_present) {
+                if (p.depth.test_enable) gfx.setDepthTest(s, p.depthFunc(), p.depth.write_enable);
+                // gl_FragDepth (depth-replace): force late-Z + unbounded ZCULL when the FS writes
+                // its own depth, else the ROP does early-Z with the interpolated z (paint order).
+                gfx.setDepthReplace(s, p.ps.writes_depth);
+                // Depth bias (glPolygonOffset): emitted per-pipeline (a disable resets a prior
+                // pipeline's bias). Only meaningful with the depth test, but harmless otherwise.
+                gfx.setDepthBias(s, p.depth.bias_enable, p.depth.bias_constant, p.depth.bias_slope, p.depth.bias_clamp);
+            }
+            // Stencil test (per pipeline). Two shapes: stencil-only (no depth attachment) and
+            // combined depth+stencil (a depth ZETA + a separate S8 stencil plane both bound).
+            if (stencil_zeta and p.stencil.test_enable) {
+                // Only force depth OFF for the stencil-only path (a bound ZETA with no depth test
+                // would otherwise run against unset depth state). For combined depth+stencil, the
+                // depth test was just enabled above and must stay. Disabling it here made green
+                // overwrite red (no depth) in the combined oracle.
+                if (!depth_present) gfx.setDepthDisabled(s);
+                if (p.stencil_back) |b| {
+                    // Two-sided: front methods = `stencil`, back methods = `stencil_back`.
+                    gfx.setStencilTestTwoSided(
+                        s,
+                        p.stencilFunc(),
+                        Pipeline.nvStencilOp(p.stencil.fail_op),
+                        Pipeline.nvStencilOp(p.stencil.depth_fail_op),
+                        Pipeline.nvStencilOp(p.stencil.pass_op),
+                        p.stencil.reference,
+                        p.stencil.compare_mask,
+                        p.stencil.write_mask,
+                        Pipeline.nvCompare(b.compare_op),
+                        Pipeline.nvStencilOp(b.fail_op),
+                        Pipeline.nvStencilOp(b.depth_fail_op),
+                        Pipeline.nvStencilOp(b.pass_op),
+                        b.reference,
+                        b.compare_mask,
+                        b.write_mask,
+                    );
+                } else {
+                    gfx.setStencilTest(
+                        s,
+                        p.stencilFunc(),
+                        Pipeline.nvStencilOp(p.stencil.fail_op),
+                        Pipeline.nvStencilOp(p.stencil.depth_fail_op),
+                        Pipeline.nvStencilOp(p.stencil.pass_op),
+                        p.stencil.reference,
+                        p.stencil.compare_mask,
+                        p.stencil.write_mask,
+                    );
+                }
             }
         }
         // Bind each bound UBO's 64-bit GPU address into CB0 at UBO_CB_BASE + binding*8.
@@ -607,43 +630,47 @@ pub const Context = struct {
             key.binding = 0;
             const desc_idx = try self.tex_slots.slotFor(key);
             if (desc_idx > max_tex_idx) max_tex_idx = desc_idx;
-            const max_mip: u32 = if (img.mip_levels > 1) img.mip_levels - 1 else 0;
-            // A cubemap is bound as a 6-face-wide 2D atlas (faces side by side, width = 6*face_w). The
-            // native cube TEX mode does not do direction->face selection on this from-scratch Blackwell
-            // path (both CUBE and ARRAY_CUBE fail, see vulcan encode.TexDim), so the isel lowers a
-            // cube sample to the major-axis math + a 2D sample at (u' = (face+u)/6, v). The 2D within-
-            // texture addressing is the proven path (the 3D within-slice u,v is unreliable).
-            var tic = if (img.is_cube)
-                // The cube is a 6-face-wide 2D atlas with a mip chain of smaller atlases. The isel
-                // samples it with an explicit LOD (TLD), so MAX_MIP_LEVEL must span the chain.
-                gfx.fillTic(img.gpu_va, img.width * 6, img.height, @import("resource.zig").ticFormat(img.format), max_mip)
-            else if (img.is_array)
-                // A 2D array (sampler2DArray): TWO_D_ARRAY TIC, `depth` layers, same stacked
-                // block-linear backing as 3D (the layer index selects one layer, no cross-filtering).
-                gfx.fillTic2dArray(img.gpu_va, img.width, img.height, img.depth, @import("resource.zig").ticFormat(img.format))
-            else if (img.depth > 1)
-                gfx.fillTic3d(img.gpu_va, img.width, img.height, img.depth, @import("resource.zig").ticFormat(img.format))
-            else
-                gfx.fillTic(img.gpu_va, img.width, img.height, @import("resource.zig").ticFormat(img.format), max_mip);
-            // GL_TEXTURE_BASE_LEVEL / GL_TEXTURE_MAX_LEVEL: clamp the sampled mip level to the view
-            // range. Only meaningful with a real chain. Both are capped at the chain length so the
-            // defaults (0 / 1000) span the whole chain unchanged.
-            gfx.setTicMipView(&tic, @min(tb.base_level, max_mip), @min(tb.max_level, max_mip));
-            // GL_TEXTURE_SWIZZLE_R/G/B/A: remap the sampled channels via the TIC *_SOURCE fields.
-            // A ZF32 depth (sampler2DShadow) texture keeps fillTic's fixed R001 swizzle (depth in R,
-            // what DEPTH_COMPARE fetches); GL does not swizzle depth textures, so skip the override.
-            if (img.format != .depth32_float) gfx.setTicSwizzle(&tic, tb.swizzle);
-            if (storesBgra(img)) swapTicRedBlue(&tic);
-            // The mip filter only engages when the image actually has a chain (else MIP_NONE keeps
-            // the base level, matching the pre-mip behavior).
-            var tsc = gfx.fillTsc(tb.filter, tb.address_u, tb.address_v, if (img.mip_levels > 1) tb.mip_filter else .none, tb.max_anisotropy);
-            gfx.setTscLodBias(&tsc, tb.lod_bias); // GL_TEXTURE_LOD_BIAS
-            gfx.setTscLodClamp(&tsc, tb.min_lod, tb.max_lod); // GL_TEXTURE_MIN_LOD / MAX_LOD
-            // GL_TEXTURE_COMPARE_MODE (sampler2DShadow): the TSC holds the depth-compare enable + func.
-            // The isel's texShadow sets the TEX z_cmpr bit so the HW compares dref vs stored depth (R).
-            gfx.setTscDepthCompare(&tsc, tb.compare_enable, @backingInt(tb.compare_op));
-            gpumem.writeWords(self.tic_pool.bytes[desc_idx * 32 ..][0..32], &tic);
-            gpumem.writeWords(self.tsc_pool.bytes[desc_idx * 32 ..][0..32], &tsc);
+            const dkey: ?DescKey = .{ .tb = key, .gpu_va = img.gpu_va, .width = img.width, .height = img.height, .format = img.format, .mip_levels = img.mip_levels, .depth = img.depth, .is_cube = img.is_cube, .is_array = img.is_array, .bgra = storesBgra(img) };
+            if (!std.meta.eql(self.desc_keys[desc_idx], dkey)) {
+                const max_mip: u32 = if (img.mip_levels > 1) img.mip_levels - 1 else 0;
+                // A cubemap is bound as a 6-face-wide 2D atlas (faces side by side, width = 6*face_w). The
+                // native cube TEX mode does not do direction->face selection on this from-scratch Blackwell
+                // path (both CUBE and ARRAY_CUBE fail, see vulcan encode.TexDim), so the isel lowers a
+                // cube sample to the major-axis math + a 2D sample at (u' = (face+u)/6, v). The 2D within-
+                // texture addressing is the proven path (the 3D within-slice u,v is unreliable).
+                var tic = if (img.is_cube)
+                    // The cube is a 6-face-wide 2D atlas with a mip chain of smaller atlases. The isel
+                    // samples it with an explicit LOD (TLD), so MAX_MIP_LEVEL must span the chain.
+                    gfx.fillTic(img.gpu_va, img.width * 6, img.height, @import("resource.zig").ticFormat(img.format), max_mip)
+                else if (img.is_array)
+                    // A 2D array (sampler2DArray): TWO_D_ARRAY TIC, `depth` layers, same stacked
+                    // block-linear backing as 3D (the layer index selects one layer, no cross-filtering).
+                    gfx.fillTic2dArray(img.gpu_va, img.width, img.height, img.depth, @import("resource.zig").ticFormat(img.format))
+                else if (img.depth > 1)
+                    gfx.fillTic3d(img.gpu_va, img.width, img.height, img.depth, @import("resource.zig").ticFormat(img.format))
+                else
+                    gfx.fillTic(img.gpu_va, img.width, img.height, @import("resource.zig").ticFormat(img.format), max_mip);
+                // GL_TEXTURE_BASE_LEVEL / GL_TEXTURE_MAX_LEVEL: clamp the sampled mip level to the view
+                // range. Only meaningful with a real chain. Both are capped at the chain length so the
+                // defaults (0 / 1000) span the whole chain unchanged.
+                gfx.setTicMipView(&tic, @min(tb.base_level, max_mip), @min(tb.max_level, max_mip));
+                // GL_TEXTURE_SWIZZLE_R/G/B/A: remap the sampled channels via the TIC *_SOURCE fields.
+                // A ZF32 depth (sampler2DShadow) texture keeps fillTic's fixed R001 swizzle (depth in R,
+                // what DEPTH_COMPARE fetches); GL does not swizzle depth textures, so skip the override.
+                if (img.format != .depth32_float) gfx.setTicSwizzle(&tic, tb.swizzle);
+                if (storesBgra(img)) swapTicRedBlue(&tic);
+                // The mip filter only engages when the image actually has a chain (else MIP_NONE keeps
+                // the base level, matching the pre-mip behavior).
+                var tsc = gfx.fillTsc(tb.filter, tb.address_u, tb.address_v, if (img.mip_levels > 1) tb.mip_filter else .none, tb.max_anisotropy);
+                gfx.setTscLodBias(&tsc, tb.lod_bias); // GL_TEXTURE_LOD_BIAS
+                gfx.setTscLodClamp(&tsc, tb.min_lod, tb.max_lod); // GL_TEXTURE_MIN_LOD / MAX_LOD
+                // GL_TEXTURE_COMPARE_MODE (sampler2DShadow): the TSC holds the depth-compare enable + func.
+                // The isel's texShadow sets the TEX z_cmpr bit so the HW compares dref vs stored depth (R).
+                gfx.setTscDepthCompare(&tsc, tb.compare_enable, @backingInt(tb.compare_op));
+                gpumem.writeWords(self.tic_pool.bytes[desc_idx * 32 ..][0..32], &tic);
+                gpumem.writeWords(self.tsc_pool.bytes[desc_idx * 32 ..][0..32], &tsc);
+                self.desc_keys[desc_idx] = dkey;
+            }
             const handle: u32 = (desc_idx & 0xfffff) | (desc_idx << 20);
             gfx.loadConstantBuffer(s, UBO_CB_BASE + idx * 8, &.{ handle, 0 });
             // A cubemap is sampled as a 6-face-wide atlas. The isel clamps the within-face u to
@@ -655,32 +682,34 @@ pub const Context = struct {
             }
         }
         gfx.bindTexturePools(s, self.tic_pool.va, @max(max_tex_idx, 1), self.tsc_pool.va, @max(max_tex_idx, 1));
-        // Mark every attribute slot the layout doesn't use inactive.
-        {
-            var i: u32 = 0;
-            while (i < 16) : (i += 1) {
-                var used = false;
-                for (p.vertex_layout.attributes) |a| {
-                    if (a.location == i) used = true;
+        if (pipe_state) {
+            // Mark every attribute slot the layout doesn't use inactive.
+            {
+                var i: u32 = 0;
+                while (i < 16) : (i += 1) {
+                    var used = false;
+                    for (p.vertex_layout.attributes) |a| {
+                        if (a.location == i) used = true;
+                    }
+                    if (!used) gfx.setVertexAttributeInactive(s, i);
                 }
-                if (!used) gfx.setVertexAttributeInactive(s, i);
             }
+            gfx.bindShader(s, 1, p.vs_sph_va, p.regCountFor(p.vs), gfx.bindGroup(.vertex)); // VS slot 1
+            gfx.bindShader(s, 5, p.ps_sph_va, p.regCountFor(p.ps), gfx.bindGroup(.pixel)); // PS slot 5
+            gfx.setCull(s, switch (p.cull.mode) {
+                .none => .none,
+                .front => .front,
+                .back => .back,
+            }, switch (p.cull.front_face) {
+                .counter_clockwise => .ccw,
+                .clockwise => .cw,
+            });
+            gfx.setBlend(s, halToNvBlend(p.blend));
+            // Color write mask (glColorMask): per-pipeline SET_CT_WRITE on target 0. Default all-true
+            // writes every channel. A stencil-only mask pass sets all-false to touch no color.
+            const wm = p.blend.write_mask;
+            gfx.setColorWriteMask(s, 0, wm[0], wm[1], wm[2], wm[3]);
         }
-        gfx.bindShader(s, 1, p.vs_sph_va, p.regCountFor(p.vs), gfx.bindGroup(.vertex)); // VS slot 1
-        gfx.bindShader(s, 5, p.ps_sph_va, p.regCountFor(p.ps), gfx.bindGroup(.pixel)); // PS slot 5
-        gfx.setCull(s, switch (p.cull.mode) {
-            .none => .none,
-            .front => .front,
-            .back => .back,
-        }, switch (p.cull.front_face) {
-            .counter_clockwise => .ccw,
-            .clockwise => .cw,
-        });
-        gfx.setBlend(s, halToNvBlend(p.blend));
-        // Color write mask (glColorMask): per-pipeline SET_CT_WRITE on target 0. Default all-true
-        // writes every channel. A stencil-only mask pass sets all-false to touch no color.
-        const wm = p.blend.write_mask;
-        gfx.setColorWriteMask(s, 0, wm[0], wm[1], wm[2], wm[3]);
     }
 
     /// Copy a record-time UBO snapshot into a fresh 256-byte-aligned region of the UBO ring and
@@ -691,7 +720,15 @@ pub const Context = struct {
     fn snapshotUbo(self: *Context, snap: []const u8) ?u64 {
         if (snap.len == 0) return null;
         if (self.ubo_ring == null) {
-            self.ubo_ring = self.dev.allocGpu(.system_wc, self.ubo_ring_size) catch return null;
+            const ring = self.dev.allocGpu(.system_wc, self.ubo_ring_size) catch return null;
+            const shadow = self.dev.gpa.alloc(u8, ring.bytes.len) catch {
+                self.dev.freeGpu(ring);
+                return null;
+            };
+            gpumem.zero(ring.bytes, ring.bytes.len);
+            @memset(shadow, 0);
+            self.ubo_ring = ring;
+            self.ubo_shadow = shadow;
         }
         var ring = if (self.ubo_spill.items.len != 0) self.ubo_spill.items[self.ubo_spill.items.len - 1] else self.ubo_ring.?;
         var off = std.mem.alignForward(u64, self.ubo_ring_off, 256);
@@ -705,7 +742,12 @@ pub const Context = struct {
             ring = chunk;
             off = 0;
         }
-        gpumem.writeBytes(ring.bytes[@intCast(off)..], snap);
+        const in_main = self.ubo_spill.items.len == 0;
+        const lo: usize = @intCast(off);
+        if (!in_main or !std.mem.eql(u8, self.ubo_shadow[lo..][0..snap.len], snap)) {
+            gpumem.write(ring.bytes[lo..], snap);
+            if (in_main) @memcpy(self.ubo_shadow[lo..][0..snap.len], snap);
+        }
         self.ubo_ring_off = off + snap.len;
         self.ubo_submit_bytes += std.mem.alignForward(u64, snap.len, 256);
         return ring.va + off;
@@ -720,6 +762,8 @@ pub const Context = struct {
             self.ubo_spill.clearRetainingCapacity();
             if (self.ubo_ring) |ring| self.dev.freeGpu(ring);
             self.ubo_ring = null;
+            self.dev.gpa.free(self.ubo_shadow);
+            self.ubo_shadow = &.{};
             const wanted = std.math.ceilPowerOfTwo(u64, self.ubo_submit_bytes) catch UBO_RING_MAX;
             self.ubo_ring_size = std.math.clamp(wanted, UBO_RING_SIZE, UBO_RING_MAX);
         }
@@ -782,7 +826,7 @@ pub const Context = struct {
         gfx.beginBlockLinearFmt(&s, threed.BLACKWELL_A, rt_va, 64, 64, @import("resource.zig").colorTargetFormat(.rgba8_unorm), 4);
         gfx.initDrawState(&s, 64, 64, self.tls.va, self.cb0.va);
         var no_tex: [8]?TexBinding = @splat(null);
-        try self.emitDrawState(&s, p, &ubo_va, &ubo_bound, &no_tex, false, false);
+        try self.emitDrawState(&s, p, &ubo_va, &ubo_bound, &no_tex, false, false, true);
         gfx.setViewport(&s, 0, 0, 64, 64, 0.0, 1.0);
         if (cap.vertex_buffer) |vbh| {
             const vb: *Resource = @ptrCast(@alignCast(vbh));
@@ -1029,6 +1073,8 @@ pub const Context = struct {
             var cur_ubo_va: [8]u64 = @splat(0);
             var cur_ubo_bound: [8]bool = @splat(false);
             var cur_tex: [8]?TexBinding = @splat(null);
+            var cur_ubo_snap: [8][]const u8 = @splat(&.{});
+            var emitted_pipe: ?*Pipeline = null;
             var state_dirty = true;
             var cleared = false;
             // Track the current viewport across the batch. null = full render target (what the
@@ -1067,7 +1113,16 @@ pub const Context = struct {
                         // the time the deferred draw executes. The bump cursor wraps at the ring end
                         // onto long-completed submits. A snapshot that exceeds the ring or an
                         // unmapped buffer (empty snapshot) falls back to the live GPU VA.
-                        cur_ubo_va[u.binding] = self.snapshotUbo(u.snapshot) orelse u.buffer.gpu_va;
+                        // The same bytes bound again keep the region already placed for them.
+                        const prev = cur_ubo_snap[u.binding];
+                        if (prev.len != 0 and cur_ubo_bound[u.binding] and std.mem.eql(u8, prev, u.snapshot)) continue;
+                        if (self.snapshotUbo(u.snapshot)) |va| {
+                            cur_ubo_va[u.binding] = va;
+                            cur_ubo_snap[u.binding] = u.snapshot;
+                        } else {
+                            cur_ubo_va[u.binding] = u.buffer.gpu_va;
+                            cur_ubo_snap[u.binding] = &.{};
+                        }
                         cur_ubo_bound[u.binding] = true;
                         state_dirty = true;
                     },
@@ -1118,7 +1173,8 @@ pub const Context = struct {
                         // the last draw (or this is the first draw). Single-pipeline single-binding
                         // submits hit this exactly once, before the first draw.
                         if (state_dirty) {
-                            try self.emitDrawState(&s, p, &cur_ubo_va, &cur_ubo_bound, &cur_tex, depth_res != null, stencil_zeta);
+                            try self.emitDrawState(&s, p, &cur_ubo_va, &cur_ubo_bound, &cur_tex, depth_res != null, stencil_zeta, emitted_pipe != p);
+                            emitted_pipe = p;
                             state_dirty = false;
                         }
                         // Clear depth/stencil once (after the first pipeline's depth/stencil state
@@ -1319,16 +1375,16 @@ pub const Context = struct {
     /// The old fixed iteration count could time out a slow-but-valid submit. The
     /// timeout here is wall-clock (5 s).
     fn waitFence(io: std.Io, semp: *volatile u32) hal.Error!void {
-        var spins: u64 = 0;
+        var spins: u32 = 0;
+        while (spins < 8192) : (spins += 1) {
+            if (semp.* == FENCE) return;
+        }
         const start = std.Io.Clock.now(.awake, io);
         while (true) {
             if (semp.* == FENCE) return;
-            spins += 1;
-            if (spins >= 8192) {
-                std.Io.sleep(io, .fromNanoseconds(50_000), .awake) catch {};
-                const elapsed = start.durationTo(std.Io.Clock.now(.awake, io));
-                if (elapsed.nanoseconds > 5 * std.time.ns_per_s) return error.DeviceLost;
-            }
+            std.Io.sleep(io, .fromNanoseconds(50_000), .awake) catch {};
+            const elapsed = start.durationTo(std.Io.Clock.now(.awake, io));
+            if (elapsed.nanoseconds > 5 * std.time.ns_per_s) return error.DeviceLost;
         }
     }
 
@@ -1534,6 +1590,7 @@ pub const Context = struct {
         if (self.stencil_zeta) |z| dev.freeGpu(z);
         if (self.tf_dummy_rt) |r| dev.freeGpu(r);
         if (self.ubo_ring) |r| dev.freeGpu(r);
+        dev.gpa.free(self.ubo_shadow);
         for (self.ubo_spill.items) |chunk| dev.freeGpu(chunk);
         self.ubo_spill.deinit(dev.gpa);
         // Truly free the pooled command buffer (clear owner so its deinit frees rather than resets).
