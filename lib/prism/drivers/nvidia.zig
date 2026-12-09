@@ -39,4 +39,5 @@ test "nvidia driver exposes its name and a real device path" {
 
 test {
     _ = @import("nvidia/tex_slots.zig");
+    _ = @import("nvidia/dmabuf.zig");
 }

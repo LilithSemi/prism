@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+const dmabuf = @import("dmabuf.zig");
 const gpumem = @import("gpumem.zig");
 const nvidia = @import("nvidia");
 const darwin = @import("darwin");
@@ -512,9 +513,9 @@ pub const Device = struct {
         if (r.bl_scratch) |bs| self.gpa.free(bs);
         // Free export resources (exportResource caches). Close the dma-buf fd first
         // so the kernel can release the GEM reference, then free the backing buffer.
-        if (r.export_fd) |fd| {
-            _ = system.close(fd);
-            r.export_fd = null;
+        if (r.export_gem) |*g| {
+            g.destroy();
+            r.export_gem = null;
         }
         if (r.export_buf) |b| {
             self.freeGpu(b);
@@ -1019,10 +1020,10 @@ pub const Device = struct {
     /// paths (see ExportMode):
     ///   - detile32:        block-linear 32bpp RT -> CE hardware-detile -> linear .system buffer.
     ///   - straight_linear: system-linear CPU image (e.g. fp16) -> CPU row-copy -> .system buffer.
-    /// Both then nvidia.memToDmaBuf the linear .system buffer. The export_buf and export_fd are
+    /// Both then copy the staged rows into an nvidia-drm buffer and return its dma-buf. The export_buf and export_gem are
     /// cached on the Resource and reused across calls (a re-detile/re-copy refreshes the pages in
     /// place). Both are freed in destroyResource. Any other resource errors with NO side effects.
-    fn exportResource(ptr: *anyopaque, resource: *hal.Resource) hal.Error!hal.DmaBufDesc {
+    pub fn exportResource(ptr: *anyopaque, resource: *hal.Resource) hal.Error!hal.DmaBufDesc {
         const self: *Device = @ptrCast(@alignCast(ptr));
         const r: *Resource = @ptrCast(@alignCast(resource));
         const mode = exportMode(r);
@@ -1033,15 +1034,21 @@ pub const Device = struct {
         const bpp: u32 = r.format.bytesPerPixel();
         const stride: u32 = r.width * bpp;
         const need: u64 = @as(u64, r.width) * r.height * bpp;
-        // Ensure the export buffer exists and is large enough. On a resize the old fd is
-        // invalidated (the backing pages move) and the old buffer freed.
+        // The dma-buf rows use a pitch the nvidia importers accept.
+        const gem_stride = dmabuf.alignedStride(r.width, bpp);
+        const gem_need = @as(usize, gem_stride) * r.height;
+        // Ensure the staging buffer exists and is large enough. On a resize the old
+        // dma-buf is stale and freed.
         if (r.export_buf == null or r.export_buf.?.bytes.len < need) {
-            if (r.export_fd) |fd| {
-                _ = system.close(fd);
-                r.export_fd = null;
+            if (r.export_gem) |*g| {
+                g.destroy();
+                r.export_gem = null;
             }
             if (r.export_buf) |b| self.freeGpu(b);
             r.export_buf = try self.allocGpu(.system, need);
+        }
+        if (r.export_gem == null) {
+            r.export_gem = dmabuf.Buffer.create(gem_need) catch return error.OutOfMemory;
         }
         switch (mode) {
             .detile32 => {
@@ -1064,23 +1071,18 @@ pub const Device = struct {
             },
             .unsupported => unreachable, // handled above.
         }
-        // Export once and cache the fd. On subsequent calls the fd is reused (the re-detile /
-        // re-copy above has already refreshed the export_buf pages in place).
-        if (r.export_fd == null) {
-            r.export_fd = nvidia.memToDmaBuf(
-                @intFromPtr(r.export_buf.?.bytes.ptr),
-                r.export_buf.?.bytes.len, // exact mmap size (GEM_IMPORT requirement)
-            ) catch |e| return nverr(e);
-        }
+        // Copy the staged rows into the nvidia-drm buffer the dma-buf names. The fd is cached,
+        // so later exports refresh the same pages.
+        copyRows(r.export_gem.?.map[0..gem_need], r.export_buf.?.bytes[0..need], r.height, gem_stride, stride);
         return hal.DmaBufDesc{
-            .fd = r.export_fd.?,
+            .fd = r.export_gem.?.fd,
             .width = r.width,
             .height = r.height,
             // fourcc/stride derive from r.format: ARGB8888/w*4 for 8-bit RGBA (matches the
             // CE-detile [B,G,R,A] byte order) or ABGR16161616F/w*8 for fp16 straight-copied.
             // The client-present slice must validate this fourcc against the compositor.
             .format = fourcc,
-            .stride = stride,
+            .stride = gem_stride,
             .offset = 0,
             .modifier = 0, // DRM_FORMAT_MOD_LINEAR
         };

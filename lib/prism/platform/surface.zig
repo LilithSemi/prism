@@ -37,7 +37,25 @@ pub const Surface = struct {
         /// Current surface dimensions, {width, height}.
         size: *const fn (ptr: *anyopaque) [2]u32,
         deinit: *const fn (ptr: *anyopaque) void,
+        /// Prepare to present the dma-buf exported for `key`, an identity the
+        /// caller keeps stable for one resource. Blocks until the compositor no
+        /// longer reads the previous export of `key`. Returns false when that
+        /// export is the attached buffer, so the caller must use the CPU path
+        /// for this frame. Null when the backend has no dma-buf present.
+        acquireDmabuf: ?*const fn (ptr: *anyopaque, key: usize) hal.Error!bool = null,
+        /// Attach, damage and commit an exported dma-buf. Returns
+        /// error.Unsupported when the compositor cannot import it.
+        presentDmabuf: ?*const fn (ptr: *anyopaque, key: usize, desc: hal.DmaBufDesc) hal.Error!void = null,
     };
+
+    pub fn acquireDmabuf(self: Surface, key: usize) hal.Error!bool {
+        const f = self.vtable.acquireDmabuf orelse return error.Unsupported;
+        return f(self.ptr, key);
+    }
+    pub fn presentDmabuf(self: Surface, key: usize, desc: hal.DmaBufDesc) hal.Error!void {
+        const f = self.vtable.presentDmabuf orelse return error.Unsupported;
+        return f(self.ptr, key, desc);
+    }
 
     pub fn currentBuffer(self: Surface) hal.Error!Buffer {
         return self.vtable.currentBuffer(self.ptr);

@@ -1,15 +1,20 @@
 //! Wayland platform backend. Connects to a compositor via Unix socket, presents
 //! via wl_shm/XRGB8888. Wayland XRGB8888 is B,G,R,X on little-endian. Reports
 //! bgra8_unorm so the present blit writes correct bytes directly. No sockets at comptime.
+//! On Linux a driver can instead present an exported dma-buf through
+//! zwp_linux_dmabuf_v1, and the wl_shm buffer stays as the fallback.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const hal = @import("../hal.zig");
 const platform = @import("../platform.zig");
 const prism_log = @import("../log.zig");
+const dmabuf = @import("wayland_dmabuf.zig");
 const wayland = @import("wayland");
 const client = wayland.client;
 const shm = wayland.shm;
+
+const dmabuf_enabled = builtin.os.tag == .linux;
 
 /// Resolve the Wayland display socket path from the process environ map
 /// (re-exported so callers only need the prism/platform module).
@@ -34,6 +39,18 @@ const WaylandSurface = struct {
     // xdg_surface.configure. 0 means "no change requested".
     pending_width: u32 = 0,
     pending_height: u32 = 0,
+    // zwp_linux_dmabuf_v1 object id, 0 when the compositor lacks it.
+    dmabuf_id: u32 = 0,
+    formats: *const dmabuf.FormatSet,
+    ring: dmabuf.Ring = .{},
+    // True while the last attached buffer came from the dma-buf ring.
+    dmabuf_active: bool = false,
+    // Outstanding zwp_linux_buffer_params_v1 import, 0 when none.
+    import_params_id: u32 = 0,
+    import_result: enum { waiting, created, failed } = .waiting,
+    import_buffer_id: u32 = 0,
+    // An event consumed while waiting on the compositor, returned by the next processEvents.
+    deferred: platform.WindowEvent = .none,
 
     fn currentBuffer(ptr: *anyopaque) hal.Error!platform.Buffer {
         const self: *WaylandSurface = @ptrCast(@alignCast(ptr));
@@ -53,10 +70,16 @@ const WaylandSurface = struct {
     /// XRGB8888 bytes from the present blit. Pixels are not mutated here since the
     /// compositor reads the shm buffer asynchronously.
     fn sendFrame(self: *WaylandSurface) hal.Error!void {
+        self.dmabuf_active = false;
+        self.ring.detach();
+        try self.attachAndCommit(self.buf_id, self.width, self.height);
+    }
+
+    fn attachAndCommit(self: *WaylandSurface, buffer_id: u32, width: u32, height: u32) hal.Error!void {
         const conn = self.conn;
         // wl_surface.attach (opcode 1): buffer, x=0, y=0
         conn.wire_writer.begin(conn.allocator, self.surface_id, 1) catch return error.DeviceLost;
-        conn.wire_writer.writeObject(conn.allocator, self.buf_id) catch return error.DeviceLost;
+        conn.wire_writer.writeObject(conn.allocator, buffer_id) catch return error.DeviceLost;
         conn.wire_writer.writeInt(conn.allocator, 0) catch return error.DeviceLost;
         conn.wire_writer.writeInt(conn.allocator, 0) catch return error.DeviceLost;
         conn.sendMessage(conn.wire_writer.finish()) catch return error.DeviceLost;
@@ -65,13 +88,132 @@ const WaylandSurface = struct {
         conn.wire_writer.begin(conn.allocator, self.surface_id, 2) catch return error.DeviceLost;
         conn.wire_writer.writeInt(conn.allocator, 0) catch return error.DeviceLost;
         conn.wire_writer.writeInt(conn.allocator, 0) catch return error.DeviceLost;
-        conn.wire_writer.writeInt(conn.allocator, @intCast(self.width)) catch return error.DeviceLost;
-        conn.wire_writer.writeInt(conn.allocator, @intCast(self.height)) catch return error.DeviceLost;
+        conn.wire_writer.writeInt(conn.allocator, @intCast(width)) catch return error.DeviceLost;
+        conn.wire_writer.writeInt(conn.allocator, @intCast(height)) catch return error.DeviceLost;
         conn.sendMessage(conn.wire_writer.finish()) catch return error.DeviceLost;
 
         // wl_surface.commit (opcode 6)
         conn.wire_writer.begin(conn.allocator, self.surface_id, 6) catch return error.DeviceLost;
         conn.sendMessage(conn.wire_writer.finish()) catch return error.DeviceLost;
+    }
+
+    fn destroyRingBuffer(self: *WaylandSurface, index: usize) void {
+        const conn = self.conn;
+        // wl_buffer.destroy (opcode 0)
+        conn.wire_writer.begin(conn.allocator, self.ring.slots[index].buffer_id, 0) catch {};
+        conn.sendMessage(conn.wire_writer.finish()) catch {};
+        self.ring.clear(index);
+    }
+
+    fn flushRing(self: *WaylandSurface) void {
+        for (0..dmabuf.slot_count) |i| {
+            if (self.ring.slots[i].buffer_id != 0) self.destroyRingBuffer(i);
+        }
+    }
+
+    fn acquireDmabuf(ptr: *anyopaque, key: usize) hal.Error!bool {
+        const self: *WaylandSurface = @ptrCast(@alignCast(ptr));
+        if (!dmabuf_enabled or self.dmabuf_id == 0) return error.Unsupported;
+        while (true) switch (self.ring.state(key)) {
+            .absent, .idle => return true,
+            .current => return false,
+            .pending => try self.pumpOne(),
+        };
+    }
+
+    fn presentDmabuf(ptr: *anyopaque, key: usize, desc: hal.DmaBufDesc) hal.Error!void {
+        const self: *WaylandSurface = @ptrCast(@alignCast(ptr));
+        if (!dmabuf_enabled or self.dmabuf_id == 0) return error.Unsupported;
+        const format = self.formats.select(desc.format, desc.modifier) orelse return error.Unsupported;
+
+        var slot = self.ring.find(key);
+        if (slot) |i| {
+            if (!std.meta.eql(self.ring.slots[i].desc, desc)) {
+                self.destroyRingBuffer(i);
+                slot = null;
+            }
+        }
+        const index = slot orelse blk: {
+            while (self.ring.victim(key) == null) try self.pumpOne();
+            const i = self.ring.victim(key).?;
+            if (self.ring.slots[i].buffer_id != 0) self.destroyRingBuffer(i);
+            const buffer_id = try self.importDmabuf(desc, format);
+            self.ring.install(i, key, buffer_id, desc);
+            break :blk i;
+        };
+
+        self.ring.markAttached(index);
+        self.dmabuf_active = true;
+        try self.attachAndCommit(self.ring.slots[index].buffer_id, desc.width, desc.height);
+    }
+
+    /// Create a wl_buffer from `desc` and wait for the compositor to accept it.
+    fn importDmabuf(self: *WaylandSurface, desc: hal.DmaBufDesc, format: u32) hal.Error!u32 {
+        const conn = self.conn;
+        const params_id = conn.objects.allocId();
+        // zwp_linux_dmabuf_v1.create_params (opcode 1): new_id
+        conn.wire_writer.begin(conn.allocator, self.dmabuf_id, 1) catch return error.OutOfMemory;
+        conn.wire_writer.writeNewId(conn.allocator, params_id) catch return error.OutOfMemory;
+        conn.sendMessage(conn.wire_writer.finish()) catch return error.DeviceLost;
+
+        // zwp_linux_buffer_params_v1.add (opcode 1): fd (out of band), plane, offset, stride, modifier hi, lo
+        conn.wire_writer.begin(conn.allocator, params_id, 1) catch return error.OutOfMemory;
+        conn.wire_writer.writeUint(conn.allocator, 0) catch return error.OutOfMemory;
+        conn.wire_writer.writeUint(conn.allocator, desc.offset) catch return error.OutOfMemory;
+        conn.wire_writer.writeUint(conn.allocator, desc.stride) catch return error.OutOfMemory;
+        conn.wire_writer.writeUint(conn.allocator, @truncate(desc.modifier >> 32)) catch return error.OutOfMemory;
+        conn.wire_writer.writeUint(conn.allocator, @truncate(desc.modifier)) catch return error.OutOfMemory;
+        shm.sendFd(conn.stream.socket.handle, conn.wire_writer.finish(), desc.fd) catch return error.DeviceLost;
+
+        // create (opcode 2): width, height, format, flags. The asynchronous
+        // request reports an unusable buffer with failed, not a protocol error.
+        conn.wire_writer.begin(conn.allocator, params_id, 2) catch return error.OutOfMemory;
+        conn.wire_writer.writeInt(conn.allocator, @intCast(desc.width)) catch return error.OutOfMemory;
+        conn.wire_writer.writeInt(conn.allocator, @intCast(desc.height)) catch return error.OutOfMemory;
+        conn.wire_writer.writeUint(conn.allocator, format) catch return error.OutOfMemory;
+        conn.wire_writer.writeUint(conn.allocator, 0) catch return error.OutOfMemory;
+        conn.sendMessage(conn.wire_writer.finish()) catch return error.DeviceLost;
+
+        self.import_params_id = params_id;
+        self.import_result = .waiting;
+        defer self.import_params_id = 0;
+        while (self.import_result == .waiting) try self.pumpOne();
+
+        // destroy (opcode 0)
+        conn.wire_writer.begin(conn.allocator, params_id, 0) catch return error.OutOfMemory;
+        conn.sendMessage(conn.wire_writer.finish()) catch return error.DeviceLost;
+        if (self.import_result == .failed) {
+            self.log.log("zwp_linux_buffer_params_v1.create failed, using wl_shm", .{});
+            return error.Unsupported;
+        }
+        return self.import_buffer_id;
+    }
+
+    /// Handle one event for the dma-buf objects. False when it is not theirs.
+    fn handleDmabufEvent(self: *WaylandSurface, object_id: u32, opcode: u16, msg: []const u8) bool {
+        if (!dmabuf_enabled) return false;
+        if (self.dmabuf_id != 0 and object_id == self.dmabuf_id) return true;
+        if (object_id == self.import_params_id and self.import_params_id != 0) {
+            if (opcode == 0) {
+                // created: the new wl_buffer id is chosen by the compositor.
+                var r = client.WireReader.init(msg) catch return true;
+                self.import_buffer_id = r.readNewId() catch 0;
+                self.import_result = if (self.import_buffer_id != 0) .created else .failed;
+            } else if (opcode == 1) {
+                self.import_result = .failed;
+            }
+            return true;
+        }
+        // wl_buffer.release (opcode 0)
+        return opcode == 0 and self.ring.release(object_id);
+    }
+
+    /// Read and handle one event while waiting on the compositor. A window
+    /// event is kept for the next processEvents call.
+    fn pumpOne(self: *WaylandSurface) hal.Error!void {
+        const event = try self.dispatchNext();
+        if (event == .none or self.deferred == .closed) return;
+        self.deferred = event;
     }
 
     fn commit(ptr: *anyopaque) hal.Error!void {
@@ -95,6 +237,8 @@ const WaylandSurface = struct {
         conn.wire_writer.begin(conn.allocator, self.pool_id, 1) catch return error.DeviceLost;
         conn.sendMessage(conn.wire_writer.finish()) catch return error.DeviceLost;
         self.pool.deinit();
+        // Exports made before the resize can name memory the driver has freed.
+        self.flushRing();
 
         const stride = w * 4;
         const pool_size = @as(usize, stride) * h;
@@ -134,10 +278,20 @@ const WaylandSurface = struct {
     /// Returns .closed on xdg_toplevel.close.
     fn processEvents(ptr: *anyopaque) hal.Error!platform.WindowEvent {
         const self: *WaylandSurface = @ptrCast(@alignCast(ptr));
+        if (self.deferred != .none) {
+            const event = self.deferred;
+            self.deferred = .none;
+            return event;
+        }
+        return self.dispatchNext();
+    }
+
+    fn dispatchNext(self: *WaylandSurface) hal.Error!platform.WindowEvent {
         const conn = self.conn;
         var msg_buf: [4096]u8 = undefined;
         const ev = client.dispatchOne(conn, &msg_buf) catch return error.DeviceLost;
         checkDisplayError(self.log, ev.object_id, ev.opcode, msg_buf[0..ev.size]);
+        if (self.handleDmabufEvent(ev.object_id, ev.opcode, msg_buf[0..ev.size])) return .none;
         if (ev.object_id == self.xdg_id and ev.opcode == 0) {
             // xdg_wm_base.ping -> pong (opcode 3)
             var r = client.WireReader.init(msg_buf[0..ev.size]) catch return .none;
@@ -169,7 +323,8 @@ const WaylandSurface = struct {
                 try self.recreateBuffer(pw, ph);
                 return .resized;
             }
-            try self.sendFrame();
+            // A dma-buf frame is already attached, and the shm buffer holds no frame.
+            if (!self.dmabuf_active) try self.sendFrame();
         } else if (ev.object_id == self.toplevel_id and ev.opcode == 1) {
             // xdg_toplevel.close
             return .closed;
@@ -186,6 +341,7 @@ const WaylandSurface = struct {
         // xdg_surface.destroy opcode 0
         self.conn.wire_writer.begin(self.conn.allocator, self.xdg_surface_id, 0) catch {};
         self.conn.sendMessage(self.conn.wire_writer.finish()) catch {};
+        self.flushRing();
         self.pool.deinit();
         self.gpa.destroy(self);
     }
@@ -196,6 +352,8 @@ const WaylandSurface = struct {
         .processEvents = &processEvents,
         .size = &size,
         .deinit = &deinit,
+        .acquireDmabuf = if (dmabuf_enabled) &acquireDmabuf else null,
+        .presentDmabuf = if (dmabuf_enabled) &presentDmabuf else null,
     };
 };
 
@@ -206,6 +364,8 @@ const WaylandDisplay = struct {
     compositor_id: u32,
     shm_id: u32,
     xdg_id: u32,
+    dmabuf_id: u32 = 0,
+    formats: dmabuf.FormatSet = .{},
     log: prism_log.Logger = .{},
 
     fn createSurface(ptr: *anyopaque, desc: platform.SurfaceDesc) hal.Error!platform.Surface {
@@ -287,6 +447,8 @@ const WaylandDisplay = struct {
             .pool_id = pool_id,
             .buf_id = buf_id,
             .toplevel_id = toplevel_id,
+            .dmabuf_id = self.dmabuf_id,
+            .formats = &self.formats,
         };
         return platform.Surface{ .ptr = s, .vtable = &WaylandSurface.vtable };
     }
@@ -294,6 +456,7 @@ const WaylandDisplay = struct {
     fn deinit(ptr: *anyopaque) void {
         const self: *WaylandDisplay = @ptrCast(@alignCast(ptr));
         self.conn.deinit();
+        self.formats.deinit(self.gpa);
         self.gpa.destroy(self);
     }
 
@@ -313,6 +476,35 @@ fn checkDisplayError(logger: prism_log.Logger, object_id: u32, opcode: u16, buf:
     const code = r.readUint() catch return;
     const msg = (r.readString() catch null) orelse "<unreadable>";
     logger.log("wl_display.error: object={d} code={d} message={s}", .{ bad_obj, code, msg });
+}
+
+/// Read the format and modifier events the compositor sends after the bind.
+fn collectFormats(
+    gpa: std.mem.Allocator,
+    conn: *client.Connection,
+    dmabuf_id: u32,
+    formats: *dmabuf.FormatSet,
+) !void {
+    const sync_id = try client.sync(conn);
+    var msg_buf: [4096]u8 = undefined;
+    while (true) {
+        const ev = try client.dispatchOne(conn, &msg_buf);
+        if (ev.object_id == sync_id) return;
+        if (ev.object_id != dmabuf_id) continue;
+        var r = try client.WireReader.init(msg_buf[0..ev.size]);
+        const format = try r.readUint();
+        switch (ev.opcode) {
+            // format: the pre-version-3 event, which implies an implicit modifier.
+            0 => try formats.add(gpa, format, dmabuf.modifier_invalid),
+            // modifier: format, modifier hi, modifier lo.
+            1 => {
+                const hi = try r.readUint();
+                const lo = try r.readUint();
+                try formats.add(gpa, format, @as(u64, hi) << 32 | lo);
+            },
+            else => {},
+        }
+    }
 }
 
 /// Block until xdg_surface.configure arrives, then send ack_configure.
@@ -363,6 +555,7 @@ pub fn create(
     var compositor_id: u32 = 0;
     var shm_id: u32 = 0;
     var xdg_id: u32 = 0;
+    var dmabuf_id: u32 = 0;
 
     var msg_buf: [4096]u8 = undefined;
     var got_sync = false;
@@ -396,6 +589,15 @@ pub fn create(
                     g.interface,
                     @min(g.version, 1),
                 ) catch return error.InitializationFailed;
+            } else if (dmabuf_enabled and dmabuf_id == 0 and std.mem.eql(u8, g.interface, "zwp_linux_dmabuf_v1")) {
+                // Version 3 reports (format, modifier) pairs as events.
+                dmabuf_id = client.bindGlobal(
+                    &conn,
+                    registry_id,
+                    g.name,
+                    g.interface,
+                    @min(g.version, 3),
+                ) catch return error.InitializationFailed;
             }
         } else if (ev.object_id == sync_cb_id) {
             got_sync = true;
@@ -403,6 +605,17 @@ pub fn create(
     }
 
     if (compositor_id == 0 or shm_id == 0 or xdg_id == 0) return error.InitializationFailed;
+
+    var formats: dmabuf.FormatSet = .{};
+    errdefer formats.deinit(gpa);
+    if (dmabuf_id != 0) {
+        collectFormats(gpa, &conn, dmabuf_id, &formats) catch {
+            // A compositor that fails the probe still gets the wl_shm path.
+            formats.deinit(gpa);
+            formats = .{};
+            dmabuf_id = 0;
+        };
+    }
 
     const d = gpa.create(WaylandDisplay) catch return error.OutOfMemory;
     d.* = .{
@@ -412,6 +625,8 @@ pub fn create(
         .compositor_id = compositor_id,
         .shm_id = shm_id,
         .xdg_id = xdg_id,
+        .dmabuf_id = dmabuf_id,
+        .formats = formats,
     };
     return platform.Display{ .ptr = d, .vtable = &WaylandDisplay.vtable };
 }
@@ -527,4 +742,8 @@ test "rgba->bgra swap restores under double application" {
     try std.testing.expectEqual(@as(u8, 0xFF), px[2]);
     swap(&px);
     try std.testing.expectEqualSlices(u8, &orig, &px);
+}
+
+test {
+    _ = dmabuf;
 }

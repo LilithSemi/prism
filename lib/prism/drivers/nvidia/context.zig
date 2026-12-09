@@ -1431,10 +1431,39 @@ pub const Context = struct {
         img.tex_dirty = false;
     }
 
+    /// Present `src` as a dma-buf without a CPU copy. Returns false when the
+    /// caller must use the CPU blit for this frame.
+    fn presentDmabuf(self: *Context, surf: *@import("surface.zig").Surface, src: *Resource) hal.Error!bool {
+        const key = @intFromPtr(src);
+        const ready = surf.platform.acquireDmabuf(key) catch |e| switch (e) {
+            error.Unsupported => {
+                surf.dmabuf_off = true;
+                return false;
+            },
+            else => return e,
+        };
+        if (!ready) return false;
+        const desc = NvDevice.exportResource(self.dev, @ptrCast(src)) catch |e| {
+            // A resource that cannot export leaves the surface's other frames on dma-buf.
+            if (e != error.Unsupported) surf.dmabuf_off = true;
+            return false;
+        };
+        surf.platform.presentDmabuf(key, desc) catch |e| switch (e) {
+            error.Unsupported => {
+                surf.dmabuf_off = true;
+                return false;
+            },
+            else => return e,
+        };
+        return true;
+    }
+
     fn present(ptr: *anyopaque, surface: *hal.Surface, source: *hal.Resource) hal.Error!void {
         const self: *Context = @ptrCast(@alignCast(ptr));
         const surf: *@import("surface.zig").Surface = @ptrCast(@alignCast(surface));
         const src: *Resource = @ptrCast(@alignCast(source));
+
+        if (!surf.dmabuf_off and try self.presentDmabuf(surf, src)) return;
 
         // CPU-map the source framebuffer (the 3D engine wrote it). The fence in
         // submit already flushed those writes to memory.
