@@ -581,6 +581,18 @@ test "Mali command buffer records native graphics state without dereferencing ha
     try std.testing.expectEqual(@as(usize, 3), internal.commands.items.len);
 }
 
+test "Mali command buffer reports no instancing and keeps single draws" {
+    const cb = try CommandBuffer.create(std.testing.allocator);
+    defer cb.deinit();
+    try std.testing.expect(!cb.supportsInstancing());
+    try cb.drawInstanced(3, 0, 0, 0);
+    try cb.drawInstanced(3, 1, 0, 0);
+    try std.testing.expectError(error.Unsupported, cb.drawInstanced(3, 2, 0, 0));
+    try std.testing.expectError(error.Unsupported, cb.drawInstanced(3, 1, 0, 1));
+    const internal: *CommandBuffer = @ptrCast(@alignCast(cb.ptr));
+    try std.testing.expectEqual(@as(usize, 1), internal.commands.items.len);
+}
+
 test "Mali submit planning validates a complete draw and vertex bounds before GPU work" {
     var target_bytes: [256]u8 = @splat(0);
     var vertex_bytes: [32]u8 = @splat(0);
