@@ -62,7 +62,6 @@ inline fn unorm8(v: f32) u8 {
     return @intFromFloat(@round(std.math.clamp(v, 0.0, 1.0) * 255.0));
 }
 
-
 /// Pack `color` (RGBA, each lane a shader value) into one pixel at byte offset `off`
 /// of `pixels`, per `fmt`. Channels the format lacks are dropped. Missing source
 /// channels default per the RGBA convention the caller supplies (alpha already 1.0).
