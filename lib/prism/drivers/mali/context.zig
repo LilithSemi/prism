@@ -8,7 +8,7 @@ const Surface = @import("surface.zig").Surface;
 const Pipeline = @import("graphics.zig").Pipeline;
 const native_draw = @import("native_draw.zig");
 
-const Draw = struct { vertex_count: u32, first_vertex: u32 };
+const Draw = struct { vertex_count: u32, first_vertex: u32, instance_count: u32 = 1, first_instance: u32 = 0 };
 
 const Command = union(enum) {
     set_render_target: *Resource,
@@ -16,6 +16,7 @@ const Command = union(enum) {
     clear: hal.Color,
     bind_pipeline: *Pipeline,
     bind_vertex_buffer: *Resource,
+    bind_instance_buffer: *Resource,
     bind_uniform_buffer: struct { binding: u32, bytes: []u8 },
     bind_texture: hal.TextureBinding,
     set_scissor: ?hal.ScissorRect,
@@ -85,6 +86,22 @@ pub const CommandBuffer = struct {
         self.commands.append(self.gpa, .{ .draw = .{ .vertex_count = vertex_count, .first_vertex = first_vertex } }) catch return error.OutOfMemory;
     }
 
+    fn bindInstanceBuffer(ptr: *anyopaque, buffer: *hal.Resource) hal.Error!void {
+        const self: *CommandBuffer = @ptrCast(@alignCast(ptr));
+        self.commands.append(self.gpa, .{ .bind_instance_buffer = @ptrCast(@alignCast(buffer)) }) catch return error.OutOfMemory;
+    }
+
+    fn drawInstanced(ptr: *anyopaque, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32) hal.Error!void {
+        const self: *CommandBuffer = @ptrCast(@alignCast(ptr));
+        if (instance_count == 0) return;
+        self.commands.append(self.gpa, .{ .draw = .{
+            .vertex_count = vertex_count,
+            .first_vertex = first_vertex,
+            .instance_count = instance_count,
+            .first_instance = first_instance,
+        } }) catch return error.OutOfMemory;
+    }
+
     fn setScissor(ptr: *anyopaque, rect: ?hal.ScissorRect) hal.Error!void {
         const self: *CommandBuffer = @ptrCast(@alignCast(ptr));
         self.commands.append(self.gpa, .{ .set_scissor = rect }) catch return error.OutOfMemory;
@@ -121,11 +138,13 @@ pub const CommandBuffer = struct {
         .clear = &clear,
         .bindPipeline = &bindPipeline,
         .bindVertexBuffer = &bindVertexBuffer,
+        .bindInstanceBuffer = &bindInstanceBuffer,
         .bindTexture = &bindTexture,
         .bindUniformBuffer = &bindUniformBuffer,
         .setScissor = &setScissor,
         .setViewport = &setViewport,
         .draw = &draw,
+        .drawInstanced = &drawInstanced,
         .reset = &reset,
         .deinit = &deinit,
     };
@@ -207,6 +226,10 @@ pub const Context = struct {
                         .size = planned.vertex.bo.size - offset,
                     },
                     .vertex_count = planned.draw.vertex_count,
+                    .instance_count = planned.draw.instance_count,
+                    .first_instance = planned.draw.first_instance,
+                    .instance_vertices = if (planned.instance) |resource| resource.bo else null,
+                    .instance_stride = planned.pipeline.instance_stride,
                     .texture = if (planned.texture) |binding| textureImage(binding.image) else null,
                     .texture_swizzle = if (planned.texture) |binding| packedSwizzle(binding.swizzle) else 0x688,
                     .texture_min_filter = if (planned.texture) |binding| samplerFilter(binding.min_filter) else .linear,
@@ -355,6 +378,7 @@ const Work = struct {
     clear: ?hal.Color = null,
     pipeline: ?*Pipeline = null,
     vertex: ?*Resource = null,
+    instance: ?*Resource = null,
     texture: ?hal.TextureBinding = null,
     textures: [8]?hal.TextureBinding = @splat(null),
     scissor: ?hal.ScissorRect = null,
@@ -373,6 +397,7 @@ const Work = struct {
 const PlannedDraw = struct {
     pipeline: *Pipeline,
     vertex: *Resource,
+    instance: ?*Resource,
     texture: ?hal.TextureBinding,
     textures: [8]?hal.TextureBinding,
     draw: Draw,
@@ -411,6 +436,10 @@ fn plan(gpa: std.mem.Allocator, buffer: *const CommandBuffer) hal.Error!Work {
         .bind_vertex_buffer => |vertex| {
             if (vertex.kind != .buffer) return error.InvalidArgument;
             work.vertex = vertex;
+        },
+        .bind_instance_buffer => |instance_buffer| {
+            if (instance_buffer.kind != .buffer) return error.InvalidArgument;
+            work.instance = instance_buffer;
         },
         .bind_uniform_buffer => |binding| work.uniforms[binding.binding] = binding.bytes,
         .bind_texture => |binding| {
@@ -451,6 +480,8 @@ fn plan(gpa: std.mem.Allocator, buffer: *const CommandBuffer) hal.Error!Work {
             const draw_bytes = std.math.mul(u64, draw_call.vertex_count, pipeline.stride) catch return error.InvalidArgument;
             const end = std.math.add(u64, first_byte, draw_bytes) catch return error.InvalidArgument;
             if (end > vertex.bo.size) return error.InvalidArgument;
+            if (draw_call.first_instance != 0 and pipeline.reads_instance_index) return error.Unsupported;
+            const instance = if (pipeline.hasInstanceAttributes()) work.instance orelse return error.InvalidArgument else null;
             const rect = viewportScissor(work.scissor, work.viewport);
             const scissor = try clippedScissor(rect, work.target.?);
             // A fully clipped draw has no visible side effects, but all of its
@@ -459,6 +490,7 @@ fn plan(gpa: std.mem.Allocator, buffer: *const CommandBuffer) hal.Error!Work {
             work.draws.append(gpa, .{
                 .pipeline = pipeline,
                 .vertex = vertex,
+                .instance = instance,
                 .texture = texture,
                 .textures = work.textures,
                 .draw = draw_call,
@@ -581,16 +613,71 @@ test "Mali command buffer records native graphics state without dereferencing ha
     try std.testing.expectEqual(@as(usize, 3), internal.commands.items.len);
 }
 
-test "Mali command buffer reports no instancing and keeps single draws" {
+test "Mali command buffer reports instancing and records instanced draws" {
     const cb = try CommandBuffer.create(std.testing.allocator);
     defer cb.deinit();
-    try std.testing.expect(!cb.supportsInstancing());
+    try std.testing.expect(cb.supportsInstancing());
     try cb.drawInstanced(3, 0, 0, 0);
-    try cb.drawInstanced(3, 1, 0, 0);
-    try std.testing.expectError(error.Unsupported, cb.drawInstanced(3, 2, 0, 0));
-    try std.testing.expectError(error.Unsupported, cb.drawInstanced(3, 1, 0, 1));
+    try cb.drawInstanced(3, 4, 3, 2);
+    try cb.draw(6, 0);
     const internal: *CommandBuffer = @ptrCast(@alignCast(cb.ptr));
-    try std.testing.expectEqual(@as(usize, 1), internal.commands.items.len);
+    try std.testing.expectEqual(@as(usize, 2), internal.commands.items.len);
+    const instanced = internal.commands.items[0].draw;
+    try std.testing.expectEqual(@as(u32, 3), instanced.vertex_count);
+    try std.testing.expectEqual(@as(u32, 4), instanced.instance_count);
+    try std.testing.expectEqual(@as(u32, 3), instanced.first_vertex);
+    try std.testing.expectEqual(@as(u32, 2), instanced.first_instance);
+    try std.testing.expectEqual(@as(u32, 1), internal.commands.items[1].draw.instance_count);
+}
+
+test "Mali planning checks the instance buffer and the first instance" {
+    var target_bytes: [256]u8 = @splat(0);
+    var vertex_bytes: [96]u8 = @splat(0);
+    var target = Resource{
+        .kind = .image,
+        .desc = .{ .image = .{ .width = 8, .height = 8, .format = .rgba8_unorm } },
+        .bo = .{ .handle = 1, .gpu_va = 0x1000, .cpu = &target_bytes, .size = target_bytes.len },
+        .gpa = std.testing.allocator,
+        .byte_size = target_bytes.len,
+        .width = 8,
+        .height = 8,
+        .row_stride = 32,
+    };
+    var vertex = Resource{
+        .kind = .buffer,
+        .desc = .{ .buffer = .{ .size = vertex_bytes.len } },
+        .bo = .{ .handle = 2, .gpu_va = 0x2000, .cpu = &vertex_bytes, .size = vertex_bytes.len },
+        .gpa = std.testing.allocator,
+        .byte_size = vertex_bytes.len,
+    };
+    var pipeline = Pipeline{ .native = undefined, .stride = 8, .requires_texture = false, .instance_stride = 16 };
+    pipeline.attributes[0] = .{ .location = 1, .format = .r32g32b32a32_float, .offset = 0, .rate = .instance };
+    pipeline.attribute_count = 1;
+    const cb = try CommandBuffer.create(std.testing.allocator);
+    defer cb.deinit();
+    try cb.setRenderTarget(@ptrCast(&target));
+    try cb.bindPipeline(@ptrCast(&pipeline));
+    try cb.bindVertexBuffer(@ptrCast(&vertex));
+    try cb.drawInstanced(3, 4, 0, 0);
+    const internal: *CommandBuffer = @ptrCast(@alignCast(cb.ptr));
+    try std.testing.expectError(error.InvalidArgument, plan(std.testing.allocator, internal));
+
+    cb.reset();
+    try cb.setRenderTarget(@ptrCast(&target));
+    try cb.bindPipeline(@ptrCast(&pipeline));
+    try cb.bindVertexBuffer(@ptrCast(&vertex));
+    try cb.bindInstanceBuffer(@ptrCast(&vertex));
+    try cb.drawInstanced(3, 4, 0, 0);
+    try cb.drawInstanced(3, 2, 0, 1);
+    var work = try plan(std.testing.allocator, internal);
+    defer work.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 2), work.draws.items.len);
+    try std.testing.expectEqual(@as(u32, 4), work.draws.items[0].draw.instance_count);
+    try std.testing.expectEqual(@as(u32, 1), work.draws.items[1].draw.first_instance);
+    try std.testing.expect(work.draws.items[1].instance == &vertex);
+
+    pipeline.reads_instance_index = true;
+    try std.testing.expectError(error.Unsupported, plan(std.testing.allocator, internal));
 }
 
 test "Mali submit planning validates a complete draw and vertex bounds before GPU work" {

@@ -15,13 +15,19 @@ pub const Program = struct {
     varying_code: ?[]u8 = null,
     varying_mask: u32 = 0,
     varying_size: u32 = 0,
+    /// The program reads the zero-based instance index from the preloaded register.
+    reads_instance_index: bool = false,
 
     pub fn deinit(self: Program, gpa: std.mem.Allocator) void {
         gpa.free(self.code);
         if (self.varying_code) |code| gpa.free(code);
     }
 };
-const Scalar = union(enum) { unknown, integer: i64, float: u32, fau: u8, pointer: usize, register: u6 };
+const Scalar = union(enum) { unknown, integer: i64, float: u32, fau: u8, pointer: usize, register: u6, instance };
+/// `vulcan.gpu` builtin number of SPIR-V InstanceIndex.
+const instance_index_builtin = 33;
+/// Zero-based instance id in the vertex preload range R59 to R61.
+const instance_register = 61;
 
 pub fn compile(gpa: std.mem.Allocator, spirv: []const u8) Error!Program {
     return compileWithMask(gpa, spirv, std.math.maxInt(u32));
@@ -90,10 +96,17 @@ pub fn compileWithMask(gpa: std.mem.Allocator, spirv: []const u8, varying_mask: 
     var compiler = Compiler{ .gpa = gpa };
     defer compiler.code.deinit(gpa);
     var attributes: u16 = 0;
+    var reads_instance_index = false;
     for (func.blockParams(block)) |param| {
         if (attr(&func, param, "binding")) |binding| {
             if (binding != 0) return error.Unsupported;
             values[idx(param)] = .{ .pointer = 0 };
+        } else if (attr(&func, param, "builtin")) |builtin| {
+            // gl_InstanceIndex. The vertex preload mask keeps the zero-based
+            // instance id in R61.
+            if (builtin != instance_index_builtin or !isI32(&func, param)) return error.Unsupported;
+            values[idx(param)] = .instance;
+            if (last_use[idx(param)] != 0) reads_instance_index = true;
         } else if (attr(&func, param, "attr")) |slot| {
             if (slot < 0x80 or slot >= 0x180 or slot % 4 != 0 or !isF32(&func, param)) return error.Unsupported;
             if (last_use[idx(param)] == 0) continue;
@@ -216,9 +229,17 @@ pub fn compileWithMask(gpa: std.mem.Allocator, spirv: []const u8, varying_mask: 
             .convert => |convert| {
                 const value = values[idx(convert.value)];
                 const kind = func.types.type_kind(func.valueType(convert.value));
-                if (value != .integer or kind != .int or kind.int.bits != 32 or !isF32(&func, result.?)) return error.Unsupported;
-                const number: f32 = if (kind.int.signedness == .signed) @floatFromInt(@as(i32, @truncate(value.integer))) else @floatFromInt(@as(u32, @truncate(@as(u64, @bitCast(value.integer)))));
-                values[idx(result.?)] = .{ .float = @bitCast(number) };
+                if (kind != .int or kind.int.bits != 32 or !isF32(&func, result.?)) return error.Unsupported;
+                if (value == .instance) {
+                    const reg = try compiler.alloc();
+                    const convert_op: u64 = if (kind.int.signedness == .signed) 0x9 else 0x19;
+                    try compiler.emit(destination(0x90, reg) | (convert_op << 16) | instance_register);
+                    values[idx(result.?)] = .{ .register = reg };
+                } else {
+                    if (value != .integer) return error.Unsupported;
+                    const number: f32 = if (kind.int.signedness == .signed) @floatFromInt(@as(i32, @truncate(value.integer))) else @floatFromInt(@as(u32, @truncate(@as(u64, @bitCast(value.integer)))));
+                    values[idx(result.?)] = .{ .float = @bitCast(number) };
+                }
             },
             .load => |load| {
                 const address = values[idx(load.ptr)];
@@ -298,6 +319,7 @@ pub fn compileWithMask(gpa: std.mem.Allocator, spirv: []const u8, varying_mask: 
         .varying_code = if (written_mask != 0) try varying.code.toOwnedSlice(gpa) else null,
         .varying_mask = written_mask,
         .varying_size = varying_size,
+        .reads_instance_index = reads_instance_index,
     };
 }
 
@@ -380,4 +402,60 @@ fn selectedOutput(slot: u32, mask: u32) bool {
 fn markUse(live: []bool, last: []usize, value: Value, position: usize) void {
     live[idx(value)] = true;
     last[idx(value)] = @max(last[idx(value)], position);
+}
+
+fn isI32(func: *const Function, value: Value) bool {
+    return switch (func.types.type_kind(func.valueType(value))) {
+        .int => |kind| kind.bits == 32,
+        else => false,
+    };
+}
+
+fn instanceShader(gpa: std.mem.Allocator) ![]u32 {
+    const op = @import("vulcan-spirv").opcodes;
+    const sc = op.StorageClass;
+    var b = try @import("vulcan-spirv").binary.Builder.init(gpa, 20);
+    errdefer b.deinit(gpa);
+    try b.emit(gpa, op.EntryPoint, &.{ op.ExecutionModel.vertex, 12, 0, 9, 10 });
+    try b.emit(gpa, op.Decorate, &.{ 9, op.Decoration.builtin, op.BuiltIn.position });
+    try b.emit(gpa, op.Decorate, &.{ 10, op.Decoration.builtin, op.BuiltIn.instance_index });
+    try b.emit(gpa, op.TypeVoid, &.{1});
+    try b.emit(gpa, op.TypeFunction, &.{ 2, 1 });
+    try b.emit(gpa, op.TypeFloat, &.{ 3, 32 });
+    try b.emit(gpa, op.TypeVector, &.{ 4, 3, 4 });
+    try b.emit(gpa, op.TypeInt, &.{ 5, 32, 1 });
+    try b.emit(gpa, op.TypePointer, &.{ 6, sc.output, 4 });
+    try b.emit(gpa, op.TypePointer, &.{ 7, sc.input, 5 });
+    try b.emit(gpa, op.Constant, &.{ 3, 8, @bitCast(@as(f32, 0.0)) });
+    try b.emit(gpa, op.Variable, &.{ 6, 9, sc.output });
+    try b.emit(gpa, op.Variable, &.{ 7, 10, sc.input });
+    try b.emit(gpa, op.Constant, &.{ 3, 11, @bitCast(@as(f32, 1.0)) });
+    try b.emit(gpa, op.Function, &.{ 1, 12, 0, 2 });
+    try b.emit(gpa, op.Label, &.{13});
+    try b.emit(gpa, op.Load, &.{ 5, 14, 10 });
+    try b.emit(gpa, op.ConvertSToF, &.{ 3, 15, 14 });
+    try b.emit(gpa, op.CompositeConstruct, &.{ 4, 16, 15, 8, 8, 11 });
+    try b.emit(gpa, op.Store, &.{ 9, 16 });
+    try b.emit(gpa, op.Return, &.{});
+    try b.emit(gpa, op.FunctionEnd, &.{});
+    return b.words.toOwnedSlice(gpa);
+}
+
+test "a vertex shader reads the instance index from register 61" {
+    const gpa = std.testing.allocator;
+    const words = try instanceShader(gpa);
+    defer gpa.free(words);
+    const program = try compile(gpa, std.mem.sliceAsBytes(words));
+    defer program.deinit(gpa);
+    try std.testing.expect(program.reads_instance_index);
+    var found = false;
+    var offset: usize = 0;
+    while (offset < program.code.len) : (offset += 8) {
+        const raw = std.mem.readInt(u64, program.code[offset..][0..8], .little);
+        if (raw >> 48 == 0x90 and (raw >> 16) & 0x1f == 0x9) {
+            try std.testing.expectEqual(@as(u64, 61), raw & 0xff);
+            found = true;
+        }
+    }
+    try std.testing.expect(found);
 }

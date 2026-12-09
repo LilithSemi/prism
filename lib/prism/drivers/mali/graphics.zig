@@ -28,6 +28,9 @@ pub const Pipeline = struct {
     vertex_uniform_bytes: usize = 0,
     fragment_uniform_bytes: usize = 0,
     varying_size: ?u32 = null,
+    instance_stride: u32 = 0,
+    /// A first instance above zero cannot be added to the shader's instance index.
+    reads_instance_index: bool = false,
 
     pub fn create(session: *mali.Session, gpa: std.mem.Allocator, desc: hal.PipelineDesc) hal.Error!Pipeline {
         if (!supportedState(desc)) return error.Unsupported;
@@ -87,6 +90,11 @@ pub const Pipeline = struct {
         return result;
     }
 
+    pub fn hasInstanceAttributes(self: *const Pipeline) bool {
+        for (self.attributes[0..self.attribute_count]) |attribute| if (attribute.rate == .instance) return true;
+        return false;
+    }
+
     pub fn deinit(self: *Pipeline, session: *mali.Session) void {
         self.native.deinit(session);
         self.* = undefined;
@@ -125,6 +133,8 @@ fn createProgrammable(session: *mali.Session, gpa: std.mem.Allocator, desc: hal.
         .vertex_uniform_bytes = program.uniform_bytes,
         .fragment_uniform_bytes = fragment.uniform_bytes,
         .varying_size = if (fragment.uses_varyings) program.varying_size else 0,
+        .instance_stride = desc.vertex_layout.instance_stride,
+        .reads_instance_index = program.reads_instance_index,
     };
     @memcpy(pipeline.attributes[0..pipeline.attribute_count], desc.vertex_layout.attributes);
     return pipeline;
@@ -148,8 +158,11 @@ fn inputLayoutFits(layout: hal.VertexLayout, required: []const u3) bool {
     var locations: u16 = 0;
     for (layout.attributes) |attribute| {
         const components = native_draw.floatComponents(attribute.format) orelse return false;
-        if (attribute.location >= 16 or attribute.offset % 4 != 0 or
-            @as(u64, attribute.offset) + @as(u64, components) * 4 > layout.stride) return false;
+        // The fixed templates read the vertex buffer only.
+        if (attribute.rate == .instance and required.len != 0) return false;
+        const stride = if (attribute.rate == .instance) layout.instance_stride else layout.stride;
+        if (attribute.location >= 16 or attribute.offset % 4 != 0 or stride == 0 or stride % 4 != 0 or
+            @as(u64, attribute.offset) + @as(u64, components) * 4 > stride) return false;
         const bit = @as(u16, 1) << @as(u4, @intCast(attribute.location));
         if (locations & bit != 0) return false;
         locations |= bit;

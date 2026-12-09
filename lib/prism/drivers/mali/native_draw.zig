@@ -97,6 +97,13 @@ pub const Draw = struct {
     pipeline: mali.NativeGraphicsPipeline,
     vertices: mali.Bo,
     vertex_count: u32,
+    /// The hardware instance index starts at zero. A non-zero first instance
+    /// moves the instance attributes instead.
+    instance_count: u32 = 1,
+    first_instance: u32 = 0,
+    /// Source of the attributes with an instance step rate.
+    instance_vertices: ?mali.Bo = null,
+    instance_stride: u32 = 0,
     texture: ?Image = null,
     textures: [8]?Texture = @splat(null),
     texture_swizzle: u12 = 0x688,
@@ -221,13 +228,19 @@ fn drawBatchClear(
         if (draw.vertex_uniforms.len > 952 or draw.fragment_uniforms.len > 992 or
             draw.vertex_uniforms.len % 4 != 0 or draw.fragment_uniforms.len % 4 != 0)
             return error.InvalidImage;
-        if (draw.vertex_count == 0 or draw.vertex_count % 3 != 0 or
+        if (draw.vertex_count == 0 or draw.vertex_count % 3 != 0 or draw.instance_count == 0 or
             draw.vertices.size < @as(u64, draw.vertex_count) * vertexStride(draw))
             return error.InvalidImage;
         for (draw.attributes) |attribute| {
             const components = floatComponents(attribute.format) orelse return error.InvalidImage;
-            if (attribute.location >= 16 or @as(u64, attribute.offset) + @as(u64, components) * 4 > vertexStride(draw))
+            const limit = if (attribute.rate == .instance) draw.instance_stride else vertexStride(draw);
+            if (attribute.location >= 16 or @as(u64, attribute.offset) + @as(u64, components) * 4 > limit)
                 return error.InvalidImage;
+        }
+        if (hasInstanceAttributes(draw)) {
+            const bo = draw.instance_vertices orelse return error.InvalidImage;
+            const size = instanceBufferSize(draw) orelse return error.InvalidImage;
+            if (size > bo.size) return error.InvalidImage;
         }
         if (draw.pipeline.vertex_layout == .textured_color and textureAt(draw, 0) == null)
             return error.InvalidImage;
@@ -254,12 +267,11 @@ fn drawBatchClear(
     // fixed ABI even when a shader consumes only location zero.
     const vertex_buffer_descriptor_index: u32 = 17;
     const vertex_buffer_offset: usize = vertex_buffer_descriptor_index * 32;
-    const vertex_driver_set_size: u64 = 18 * 32;
+    const instance_buffer_descriptor_index: u32 = 18;
     // Resource tables are 64-byte aligned arrays of four 16-byte entries.
     // Fragment table entry 1 points at the user descriptor set containing a
     // Texture followed by its Sampler; shaders address them as handles
     // 0x01000000 and 0x01000001.
-    const vertex_resource_offset: usize = 576;
     const fragment_resource_offset: usize = 640;
     const fragment_descriptors_offset: usize = 4096;
     const texture_plane_offset: usize = 4608;
@@ -310,7 +322,14 @@ fn drawBatchClear(
         const stride = vertexStride(draw);
         if (draw.attributes.len != 0) {
             for (draw.attributes) |attribute| {
-                const descriptor = descriptors.VertexAttributeF32.init(floatComponents(attribute.format).?, attribute.offset, vertex_buffer_descriptor_index, stride);
+                const components = floatComponents(attribute.format).?;
+                const descriptor = if (attribute.rate == .instance) descriptors.VertexAttributeF32.initRate(
+                    components,
+                    attribute.offset + draw.first_instance * draw.instance_stride,
+                    instance_buffer_descriptor_index,
+                    draw.instance_stride,
+                    .{ .instance = 1 },
+                ) else descriptors.VertexAttributeF32.init(components, attribute.offset, vertex_buffer_descriptor_index, stride);
                 copyWords(state_cpu, attribute.location * 32, &descriptor.words);
             }
         } else {
@@ -337,8 +356,12 @@ fn drawBatchClear(
         copyWords(state_cpu, 16 * 32, &dummy_sampler.words);
         const vertex_buffer = descriptors.Buffer.init(draw.vertices.gpu_va, draw.vertex_count * stride);
         copyWords(state_cpu, vertex_buffer_offset, &vertex_buffer.words);
-        const vertex_resource = descriptors.Resource.init(state_va, vertex_driver_set_size, true);
-        copyWords(state_cpu, vertex_resource_offset, &vertex_resource.words);
+        if (hasInstanceAttributes(draw)) {
+            const instance_buffer = descriptors.Buffer.init(draw.instance_vertices.?.gpu_va, instanceBufferSize(draw).?);
+            copyWords(state_cpu, instance_buffer_descriptor_index * 32, &instance_buffer.words);
+        }
+        const vertex_resource = descriptors.Resource.init(state_va, vertexDriverSetSize(draw), true);
+        copyWords(state_cpu, vertexResourceOffset(draw), &vertex_resource.words);
         const fragment_resource = descriptors.Resource.init(state_va + 160, 32, true);
         copyWords(state_cpu, fragment_resource_offset, &fragment_resource.words);
         const descriptor_set_resource = descriptors.Resource.init(state_va + fragment_descriptors_offset, 8 * 64, true);
@@ -452,7 +475,7 @@ fn drawBatchClear(
     for (draws, 0..) |draw, draw_index| {
         const state_va = state.gpu_va + @as(u64, @intCast(draw_index)) * state_stride;
         const pipeline = draw.pipeline;
-        try vt.move48(0, state_va + vertex_resource_offset + 4);
+        try vt.move48(0, state_va + vertexResourceOffset(draw) + 4);
         try vt.move48(4, state_va + fragment_resource_offset + 4);
         try vt.move64(8, state_va + vertex_fau_offset | (fauCount(72, draw.vertex_uniforms.len) << 56));
         try vt.move64(12, state_va + fragment_fau_offset | (fauCount(32, draw.fragment_uniforms.len) << 56));
@@ -483,12 +506,7 @@ fn drawBatchClear(
         try vt.move32(57, flags);
         try vt.move32(58, 0x0001_ffff);
         try vt.move32(38, 0x0000_1000);
-        try vt.move32(32, 0);
-        try vt.move32(33, draw.vertex_count);
-        try vt.move32(34, 1);
-        try vt.move32(35, 0);
-        try vt.move32(36, 0);
-        try vt.move32(37, 0);
+        try emitDrawRegisters(vt, draw);
         // Match Mesa's v10 CSF convention: slots 0-2 are reserved for
         // load/store and deferred work, while render iterations start at 3.
         try vt.setScoreboardEntry(3, 0);
@@ -563,6 +581,34 @@ fn varyingSize(layout: mali.NativeGraphicsPipeline.VertexLayout) u32 {
         .textured_color => 32,
         .rrect => 48,
     };
+}
+
+fn hasInstanceAttributes(draw: Draw) bool {
+    for (draw.attributes) |attribute| if (attribute.rate == .instance) return true;
+    return false;
+}
+
+/// An instance buffer descriptor follows the vertex buffer descriptor, so the
+/// driver set grows by one entry and its resource table moves past it.
+fn vertexDriverSetSize(draw: Draw) u64 {
+    return if (hasInstanceAttributes(draw)) 19 * 32 else 18 * 32;
+}
+
+fn vertexResourceOffset(draw: Draw) usize {
+    return if (hasInstanceAttributes(draw)) 704 else 576;
+}
+
+/// Bytes of the instance buffer that the draw reads, or null when they do not
+/// fit in 32 bits.
+fn instanceBufferSize(draw: Draw) ?u32 {
+    const last = @as(u64, draw.first_instance) + draw.instance_count - 1;
+    var size: u64 = 0;
+    for (draw.attributes) |attribute| {
+        if (attribute.rate != .instance) continue;
+        const components = floatComponents(attribute.format) orelse return null;
+        size = @max(size, @as(u64, attribute.offset) + last * draw.instance_stride + @as(u64, components) * 4);
+    }
+    return std.math.cast(u32, size);
 }
 
 fn vertexStride(draw: Draw) u32 {
@@ -896,4 +942,54 @@ fn textureAt(draw: Draw, slot: usize) ?Texture {
     if (slot != 0) return null;
     const image = draw.texture orelse return null;
     return .{ .image = image, .swizzle = draw.texture_swizzle, .min_filter = draw.texture_min_filter, .mag_filter = draw.texture_mag_filter, .address_u = draw.texture_address_u, .address_v = draw.texture_address_v, .depth = draw.texture_depth };
+}
+
+fn emitDrawRegisters(b: *csf.Builder, draw: Draw) csf.Error!void {
+    try b.move32(32, 0);
+    try b.move32(33, draw.vertex_count);
+    try b.move32(34, draw.instance_count);
+    try b.move32(35, 0);
+    try b.move32(36, 0);
+    try b.move32(37, 0);
+}
+
+test "Mali draw registers carry the instance count and keep the instance offset at zero" {
+    var words: [6]u64 = undefined;
+    var b = csf.Builder.init(&words);
+    var draw: Draw = .{ .pipeline = undefined, .vertices = undefined, .vertex_count = 6, .instance_count = 5, .first_instance = 7 };
+    try emitDrawRegisters(&b, draw);
+    try std.testing.expectEqualSlices(u64, &.{
+        0x0220_0000_0000_0000,
+        0x0221_0000_0000_0006,
+        0x0222_0000_0000_0005,
+        0x0223_0000_0000_0000,
+        0x0224_0000_0000_0000,
+        0x0225_0000_0000_0000,
+    }, b.words());
+    b.reset();
+    draw.instance_count = 1;
+    try emitDrawRegisters(&b, draw);
+    try std.testing.expectEqual(@as(u64, 0x0222_0000_0000_0001), b.words()[2]);
+}
+
+test "Mali instance buffer size follows the first instance and the instance stride" {
+    var draw: Draw = .{
+        .pipeline = undefined,
+        .vertices = undefined,
+        .vertex_count = 3,
+        .instance_count = 4,
+        .instance_stride = 16,
+        .attributes = &.{
+            .{ .location = 0, .format = .r32g32_float, .offset = 0 },
+            .{ .location = 1, .format = .r32g32b32a32_float, .offset = 0, .rate = .instance },
+        },
+    };
+    try std.testing.expect(hasInstanceAttributes(draw));
+    try std.testing.expectEqual(@as(?u32, 3 * 16 + 16), instanceBufferSize(draw));
+    draw.first_instance = 2;
+    try std.testing.expectEqual(@as(?u32, 5 * 16 + 16), instanceBufferSize(draw));
+    draw.attributes = draw.attributes[0..1];
+    try std.testing.expect(!hasInstanceAttributes(draw));
+    try std.testing.expectEqual(@as(usize, 576), vertexResourceOffset(draw));
+    try std.testing.expectEqual(@as(u64, 18 * 32), vertexDriverSetSize(draw));
 }
