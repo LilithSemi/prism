@@ -3086,6 +3086,147 @@ test "near plane: a vertex behind the eye is clipped instead of mirrored" {
     try std.testing.expect(px[high] < 50);
 }
 
+const wide_vs =
+    \\attribute vec2 aPos;
+    \\attribute vec2 aLocal;
+    \\attribute vec4 aParams;
+    \\attribute vec4 aColor;
+    \\attribute vec4 aCorners;
+    \\varying vec2 vLocal;
+    \\varying vec4 vParams;
+    \\varying vec4 vColor;
+    \\varying vec4 vCorners;
+    \\void main() {
+    \\    gl_Position = vec4(aPos, 0.0, 1.0);
+    \\    vLocal = aLocal;
+    \\    vParams = aParams;
+    \\    vColor = aColor;
+    \\    vCorners = aCorners;
+    \\}
+;
+
+const wide_fs_14 =
+    \\precision mediump float;
+    \\varying vec2 vLocal;
+    \\varying vec4 vParams;
+    \\varying vec4 vColor;
+    \\varying vec4 vCorners;
+    \\void main() {
+    \\    float k = vParams.x + 2.0 * vParams.y + 3.0 * vParams.z + 4.0 * vParams.w + 5.0 * vCorners.x + 6.0 * vCorners.y + 7.0 * vCorners.z + 8.0 * vCorners.w;
+    \\    float a = (vLocal.x > -100.0 && vLocal.y > -100.0 && abs(k - 204.0) < 0.5) ? vColor.a : 0.0;
+    \\    gl_FragColor = vec4(vColor.rgb, a);
+    \\}
+;
+
+const wide_fs_14_flat =
+    \\precision mediump float;
+    \\varying vec2 vLocal;
+    \\varying vec4 vParams;
+    \\varying vec4 vColor;
+    \\varying vec4 vCorners;
+    \\void main() {
+    \\    float k = vParams.x + 2.0 * vParams.y + 3.0 * vParams.z + 4.0 * vParams.w + 5.0 * vCorners.x + 6.0 * vCorners.y + 7.0 * vCorners.z + 8.0 * vCorners.w;
+    \\    float a = vColor.a * (1.0 - step(0.5, abs(k - 204.0))) * step(-100.0, vLocal.x) * step(-100.0, vLocal.y);
+    \\    gl_FragColor = vec4(vColor.rgb, a);
+    \\}
+;
+
+const wide_fs_8 =
+    \\precision mediump float;
+    \\varying vec2 vLocal;
+    \\varying vec4 vColor;
+    \\varying vec2 vParams;
+    \\void main() {
+    \\    float a = (vLocal.x > -100.0 && vParams.x == 1.0) ? vColor.a : 0.0;
+    \\    gl_FragColor = vec4(vColor.rgb, a);
+    \\}
+;
+
+/// Draws a 32x32 rect on a 64x32 target with a 16 float vertex and checks every pixel.
+fn expectWideRect(fs_src: []const u8, split_draws: bool) !void {
+    const glsl = @import("../../glsl.zig");
+    const Device = @import("device.zig").Device;
+    const gpa = std.testing.allocator;
+    const W = 64;
+    const H = 32;
+
+    const vs_bytes = try glsl.compileForStage(gpa, wide_vs, .vertex);
+    defer gpa.free(vs_bytes);
+    const fs_bytes = try glsl.compileForStage(gpa, fs_src, .fragment);
+    defer gpa.free(fs_bytes);
+    const dev = try Device.create(gpa, std.testing.io);
+    defer dev.deinit();
+    const vs = try dev.createShaderModule(.{ .stage = .vertex, .code = vs_bytes });
+    defer dev.destroyShaderModule(vs);
+    const fs = try dev.createShaderModule(.{ .stage = .fragment, .code = fs_bytes });
+    defer dev.destroyShaderModule(fs);
+    const attrs = [_]hal.VertexAttribute{
+        .{ .location = 0, .format = .r32g32_float, .offset = 0 },
+        .{ .location = 1, .format = .r32g32_float, .offset = 8 },
+        .{ .location = 2, .format = .r32g32b32a32_float, .offset = 16 },
+        .{ .location = 3, .format = .r32g32b32a32_float, .offset = 32 },
+        .{ .location = 4, .format = .r32g32b32a32_float, .offset = 48 },
+    };
+    const pipe = try dev.createPipeline(.{
+        .vertex = vs,
+        .fragment = fs,
+        .vertex_layout = .{ .stride = 64, .attributes = &attrs },
+        .color_format = .rgba8_unorm,
+    });
+    defer dev.destroyPipeline(pipe);
+
+    const corners = [6][2]f32{ .{ 0, -1 }, .{ 1, -1 }, .{ 1, 1 }, .{ 0, -1 }, .{ 1, 1 }, .{ 0, 1 } };
+    const vb = try dev.createResource(.{ .buffer = .{ .size = 6 * 64 } });
+    defer dev.destroyResource(vb);
+    const bytes = try dev.mapResource(vb);
+    for (corners, 0..) |c, i| {
+        putF32s(bytes[i * 64 ..], &.{
+            c[0], c[1], c[0] * 16, c[1] * 16, 1, 2, 3, 4,
+            1,    1,    1,         1,         5, 6, 7, 8,
+        });
+    }
+    const target = try dev.createResource(.{ .image = .{ .width = W, .height = H, .format = .rgba8_unorm } });
+    defer dev.destroyResource(target);
+    const ctx = try dev.createContext();
+    defer ctx.deinit();
+    const cb = try ctx.beginCommands();
+    defer cb.deinit();
+    try cb.setRenderTarget(target);
+    try cb.clear(.{ .r = 0, .g = 0, .b = 0, .a = 0 });
+    try cb.bindPipeline(pipe);
+    try cb.bindVertexBuffer(vb);
+    if (split_draws) {
+        try cb.draw(3, 0);
+        try cb.draw(3, 3);
+    } else {
+        try cb.draw(6, 0);
+    }
+    try ctx.submit(cb);
+    const px = try dev.mapResource(target);
+    for (0..H) |y| {
+        for (0..W) |x| {
+            const want: u8 = if (x >= 32) 255 else 0;
+            try std.testing.expectEqual(want, px[(y * W + x) * 4]);
+        }
+    }
+}
+
+test "wide vertex: a rect with 14 varyings is drawn in full" {
+    try expectWideRect(wide_fs_14, false);
+}
+
+test "wide vertex: a rect with 14 varyings drawn as two triangle draws" {
+    try expectWideRect(wide_fs_14, true);
+}
+
+test "wide vertex: a straight-line shader with 14 varyings is drawn in full" {
+    try expectWideRect(wide_fs_14_flat, false);
+}
+
+test "wide vertex: a rect with 8 varyings is drawn in full" {
+    try expectWideRect(wide_fs_8, false);
+}
+
 test "far plane: a vertex beyond the far plane is clipped" {
     const glsl = @import("../../glsl.zig");
     const Device = @import("device.zig").Device;
