@@ -1637,3 +1637,40 @@ test "nvidia mapResource (CE path) matches the CPU de-swizzle for rgba8 and bgra
         try std.testing.expectEqualSlices(u8, ref, try dev.mapResource(rt));
     }
 }
+
+test "nvidia exportResource dma-buf pixels match the CPU de-swizzle at 1080p (skips without a GPU)" {
+    const gpa = std.testing.allocator;
+    const dev = Device.create(gpa, std.testing.io) catch return error.SkipZigTest;
+    defer dev.deinit();
+    const self: *Device = @ptrCast(@alignCast(dev.ptr));
+    const w: u32 = 1920;
+    const h: u32 = 1080;
+    const rt = try dev.createResource(.{ .image = .{ .width = w, .height = h, .format = .bgra8_unorm, .usage = .{ .render_target = true } } });
+    defer dev.destroyResource(rt);
+    const ctx = try dev.createContext();
+    defer ctx.deinit();
+    const cb = try ctx.beginCommands();
+    defer cb.deinit();
+    try cb.setRenderTarget(rt);
+    try cb.clear(.{ .r = 0.25, .g = 0.5, .b = 0.75, .a = 1.0 });
+    try ctx.submit(cb);
+
+    const r: *Resource = @ptrCast(@alignCast(rt));
+    _ = try dev.mapResource(rt);
+    const ground = try gpa.alloc(u8, @as(usize, w) * h * 4);
+    defer gpa.free(ground);
+    try self.deswizzleBlockLinear(r, ground, @as(usize, w) * 4, .bgra_straight, 4);
+
+    const start = std.Io.Clock.now(.awake, std.testing.io);
+    const desc = try dev.exportResource(rt);
+    const elapsed = start.durationTo(std.Io.Clock.now(.awake, std.testing.io));
+    std.debug.print("exportResource 1080p first call: {d} us\n", .{@divTrunc(elapsed.nanoseconds, 1000)});
+
+    const gem = r.export_gem.?;
+    try std.testing.expectEqual(desc.fd, gem.fd);
+    var y: u32 = 0;
+    while (y < h) : (y += 1) {
+        const row = @as(usize, y) * desc.stride;
+        try std.testing.expectEqualSlices(u8, ground[@as(usize, y) * w * 4 ..][0 .. w * 4], gem.map[row..][0 .. w * 4]);
+    }
+}
