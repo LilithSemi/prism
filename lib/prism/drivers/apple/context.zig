@@ -101,6 +101,7 @@ pub const CommandBuffer = struct {
 /// render passes. Draws without a clear preserve the target's existing pixels.
 pub const Context = struct {
     dev: *AppleDevice,
+    draws: std.ArrayList(@import("render.zig").Draw) = .empty,
 
     pub fn create(dev: *AppleDevice) hal.Error!hal.Context {
         const self = dev.gpa.create(Context) catch return error.OutOfMemory;
@@ -131,24 +132,24 @@ pub const Context = struct {
         var depth: ?Render.Depth = null;
         var uniforms: [8]?*Resource = @splat(null);
         var textures: [8]?hal.TextureBinding = @splat(null);
-        var draws: [32]Render.Draw = undefined;
-        var count: usize = 0;
+        const draws = &self.draws;
+        draws.clearRetainingCapacity();
         for (buf.cmds.items) |cmd| switch (cmd) {
             .set_render_target => |t| {
                 if (t.kind != .image) return error.InvalidArgument;
                 if (target == t) continue;
-                if (target) |old| try self.finishPass(old, clear_color, draws[0..count], depth, execute);
+                if (target) |old| try self.finishPass(old, clear_color, draws.items, depth, execute);
                 target = t;
                 clear_color = null;
-                count = 0;
+                draws.clearRetainingCapacity();
                 depth = null;
             },
             .clear => |c| {
                 const t = target orelse return error.InvalidArgument;
-                try self.finishPass(t, clear_color, draws[0..count], depth, execute);
+                try self.finishPass(t, clear_color, draws.items, depth, execute);
                 if (depth) |*d| d.clear = null;
                 clear_color = c;
-                count = 0;
+                draws.clearRetainingCapacity();
             },
             .bind_pipeline => |p| pipeline = @ptrCast(@alignCast(p)),
             .bind_vertex_buffer => |v| vertex = v,
@@ -162,26 +163,25 @@ pub const Context = struct {
                 if (depth) |old| {
                     if (old.resource == d.resource and d.clear == null) continue;
                 }
-                if (count != 0) {
-                    try self.finishPass(target.?, clear_color, draws[0..count], depth, execute);
+                if (draws.items.len != 0) {
+                    try self.finishPass(target.?, clear_color, draws.items, depth, execute);
                     clear_color = null;
-                    count = 0;
+                    draws.clearRetainingCapacity();
                 }
                 depth = .{ .resource = d.resource, .clear = d.clear };
             },
             .draw => |d| {
                 if (target == null or pipeline == null or (vertex == null and pipeline.?.stride != 0)) return error.InvalidArgument;
-                if (count == draws.len) {
-                    try self.finishPass(target.?, clear_color, draws[0..count], depth, execute);
+                if (draws.items.len == Render.max_draws) {
+                    try self.finishPass(target.?, clear_color, draws.items, depth, execute);
                     clear_color = null;
                     if (depth) |*z| z.clear = null;
-                    count = 0;
+                    draws.clearRetainingCapacity();
                 }
-                draws[count] = .{ .pipeline = pipeline.?, .vertex = vertex, .count = d.vertex_count, .first = d.first_vertex, .instances = d.instances, .uniforms = uniforms, .textures = textures };
-                count += 1;
+                draws.append(self.dev.gpa, .{ .pipeline = pipeline.?, .vertex = vertex, .count = d.vertex_count, .first = d.first_vertex, .instances = d.instances, .uniforms = uniforms, .textures = textures }) catch return error.OutOfMemory;
             },
         };
-        try self.finishPass(target orelse return error.InvalidArgument, clear_color, draws[0..count], depth, execute);
+        try self.finishPass(target orelse return error.InvalidArgument, clear_color, draws.items, depth, execute);
     }
 
     fn finishPass(self: *Context, target: *Resource, color: ?hal.Color, draws: []const @import("render.zig").Draw, depth: ?@import("render.zig").Depth, execute: bool) hal.Error!void {
@@ -309,6 +309,7 @@ pub const Context = struct {
 
     fn deinit(ptr: *anyopaque) void {
         const self: *Context = @ptrCast(@alignCast(ptr));
+        self.draws.deinit(self.dev.gpa);
         self.dev.gpa.destroy(self);
     }
 

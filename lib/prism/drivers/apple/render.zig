@@ -8,6 +8,7 @@ const aserr = @import("device.zig").aserr;
 const Resource = @import("resource.zig").Resource;
 const Pipeline = @import("pipeline.zig").Pipeline;
 const PAGE = asahi.PAGE;
+const Program = @import("graphics.zig").Program;
 
 pub const Draw = struct {
     pipeline: *Pipeline,
@@ -18,6 +19,54 @@ pub const Draw = struct {
     uniforms: [8]?*Resource = @splat(null),
     textures: [8]?hal.TextureBinding = @splat(null),
 };
+
+/// Most draws recorded in one render pass. Per-draw scratch buffers scale with the draw count.
+pub const max_draws = 256;
+
+/// Scratch buffers that hold one record per draw, and the bytes each record needs.
+const per_draw_slots = [_]usize{ 3, 4, 7, 8, 10, 16, 18 };
+const per_draw_bytes = [_]usize{ 64, 64, 128, 256, 256, 128, 256 };
+const slot_stride: u64 = 0x10_0000;
+
+comptime {
+    for (per_draw_bytes) |bytes| std.debug.assert(bytes * (max_draws + 1) + 8 <= slot_stride);
+}
+
+/// Size in bytes of scratch buffer `index` for a pass of `draw_count` draws.
+fn scratchSize(index: usize, draw_count: usize, vertex_bytes: usize, fragment_bytes: usize) usize {
+    const bytes = switch (index) {
+        0 => vertex_bytes,
+        1 => fragment_bytes,
+        else => for (per_draw_slots, per_draw_bytes) |slot, each| {
+            if (slot == index) break (draw_count + 1) * each + 8;
+        } else PAGE,
+    };
+    return @max(PAGE, std.mem.alignForward(usize, bytes, PAGE));
+}
+
+/// GPU address of scratch buffer `index`. Per-draw buffers each get a slot
+/// that holds the largest pass.
+fn scratchVa(index: usize) u64 {
+    if (index == 0) return asahi.USC_EXEC_BASE + 0x0100_0000;
+    if (index == 1) return asahi.USC_EXEC_BASE + 0x0200_0000;
+    for (per_draw_slots, 0..) |slot, n| {
+        if (slot == index) return asahi.USC_EXEC_BASE + 0x0300_0000 + n * slot_stride;
+    }
+    return asahi.USC_EXEC_BASE + (index + 1) * PAGE;
+}
+
+/// Write the 64-bit address that two long immediate moves at `offset` load.
+fn patchAddress(code: []u8, offset: usize, va: u64) void {
+    std.mem.writeInt(u32, code[offset + 2 ..][0..4], @truncate(va), .little);
+    std.mem.writeInt(u32, code[offset + 10 ..][0..4], @truncate(va >> 32), .little);
+}
+
+fn patchProgram(code: []u8, program: *const Program, bases: []const u64) hal.Error!void {
+    for (program.uniform_patches[0..program.uniform_patch_count]) |patch| {
+        if (patch.binding >= bases.len or bases[patch.binding] == 0) return error.InvalidArgument;
+        patchAddress(code, patch.offset, bases[patch.binding]);
+    }
+}
 
 pub const Depth = struct { resource: *Resource, clear: ?f32 };
 
@@ -68,7 +117,7 @@ fn depthFromTiled(linear: []u8, tiled: []const u8, width: usize, height: usize, 
 
 /// Identity set used to run each cache clean or texture upload once per pass.
 const SeenSet = struct {
-    items: [64]*const anyopaque = undefined,
+    items: [512]*const anyopaque = undefined,
     len: usize = 0,
 
     /// Returns true when `item` was not in the set. A full set reports every new item as unseen.
@@ -182,7 +231,7 @@ fn samplerDescriptor(out: []u8, binding: hal.TextureBinding) void {
 
 pub fn validate(target: *Resource, draws: []const Draw) hal.Error!void {
     if (target.kind != .image) return error.InvalidArgument;
-    if (draws.len > 32) return error.Unsupported;
+    if (draws.len > max_draws) return error.Unsupported;
     var vs_bytes: usize = 0;
     var fs_bytes: usize = 0;
     for (draws) |draw| {
@@ -206,7 +255,7 @@ pub fn validate(target: *Resource, draws: []const Draw) hal.Error!void {
         vs_bytes = std.mem.alignForward(usize, vs_bytes, 64) + draw.pipeline.vertex.len;
         fs_bytes = std.mem.alignForward(usize, fs_bytes, 64) + draw.pipeline.fragment.len;
     }
-    if (vs_bytes > 32 * 16384 or fs_bytes > 32 * 16384) return error.Unsupported;
+    if (vs_bytes > max_draws * 16384 or fs_bytes > max_draws * 16384) return error.Unsupported;
 }
 
 fn bindings(out: []u8, vs: *const @import("graphics.zig").Program, fs: *const @import("graphics.zig").Program) u32 {
@@ -242,11 +291,8 @@ fn runPass(dev: *Device, target: *Resource, clear: ?hal.Color, draws: []const Dr
     }
     errdefer dev.scratch.release(dev);
     for (&bos, 0..) |*bo, i| {
-        const size = if (i == 0) @max(PAGE, std.mem.alignForward(usize, vertex_bytes, PAGE)) else if (i == 1) @max(PAGE, std.mem.alignForward(usize, fragment_bytes, PAGE)) else PAGE;
-        // Shader streams grow with the number of draws. Give them separate VA
-        // ranges so larger programs cannot overlap the per-pass state pages.
-        const va = asahi.USC_EXEC_BASE + if (i == 0) @as(u64, 0x0100_0000) else if (i == 1) @as(u64, 0x0200_0000) else (i + 1) * PAGE;
-        bo.* = try dev.scratch.acquire(dev, i, size, va);
+        const size = scratchSize(i, draws.len, vertex_bytes, fragment_bytes);
+        bo.* = try dev.scratch.acquire(dev, i, size, scratchVa(i));
     }
     const vs_code = bos[0];
     const fs_code = bos[1];
@@ -284,6 +330,7 @@ fn runPass(dev: *Device, target: *Resource, clear: ?hal.Color, draws: []const Dr
         asahi.cleanToPoC(bo.cpu);
     }
 
+    const bg_texture = draws.len * 256;
     const stride = std.mem.alignForward(u32, target.width * 4, 16);
     const temporary = if (stride != target.width * 4)
         try dev.halDevice().createResource(.{ .buffer = .{ .size = @as(usize, stride) * target.height } })
@@ -306,8 +353,8 @@ fn runPass(dev: *Device, target: *Resource, clear: ?hal.Color, draws: []const Dr
         var physical = target.*;
         physical.format = .rgba8_unorm;
         physical.desc.image.mip_levels = 1;
-        textureDescriptor(texture_descriptors.cpu[8192..], .{ .binding = 0, .image = @ptrCast(target) }, &physical, output.bo.gpu_va, stride);
-        put64(bg_usc.cpu, 0, 0xdd | (1 << 20) | (((texture_descriptors.gpu_va + 8192) >> 3) << 27));
+        textureDescriptor(texture_descriptors.cpu[bg_texture..], .{ .binding = 0, .image = @ptrCast(target) }, &physical, output.bo.gpu_va, stride);
+        put64(bg_usc.cpu, 0, 0xdd | (1 << 20) | (((texture_descriptors.gpu_va + bg_texture) >> 3) << 27));
         put64(bg_usc.cpu, 8, 0x9d | (1 << 20) | ((sampler.gpu_va >> 3) << 27));
         _ = r.buildBgUsc(bg_usc.cpu[16..], @intCast(bg_code.gpu_va - asahi.USC_EXEC_BASE), program.registers);
     }
@@ -331,19 +378,20 @@ fn runPass(dev: *Device, target: *Resource, clear: ?hal.Color, draws: []const Dr
         if (draw.count == 0) continue;
         vs_offset = std.mem.alignForward(usize, vs_offset, 64);
         fs_offset = std.mem.alignForward(usize, fs_offset, 64);
-        var vertex = draw.pipeline.vertex;
-        vertex.patchVertexBase(if (draw.vertex) |v| v.bo.gpu_va else 0);
+        const vertex = &draw.pipeline.vertex;
+        const fragment = &draw.pipeline.fragment;
         var bases: [8]u64 = @splat(0);
         for (draw.uniforms, 0..) |resource, binding| if (resource) |res| {
             bases[binding] = res.bo.gpu_va;
             if (cleaned.add(res)) asahi.cleanToPoC(res.bo.cpu);
         };
-        try vertex.patchUniforms(&bases);
-        @memcpy(vs_code.cpu[vs_offset..][0..vertex.len], vertex.bytes[0..vertex.len]);
-        var fragment_program = draw.pipeline.fragment;
-        try fragment_program.patchUniforms(&bases);
-        const fragment = &fragment_program;
-        @memcpy(fs_code.cpu[fs_offset..][0..fragment.len], fragment.bytes[0..fragment.len]);
+        const vs_dst = vs_code.cpu[vs_offset..][0..vertex.len];
+        @memcpy(vs_dst, vertex.bytes[0..vertex.len]);
+        patchAddress(vs_dst, 0, if (draw.vertex) |v| v.bo.gpu_va else 0);
+        try patchProgram(vs_dst, vertex, &bases);
+        const fs_dst = fs_code.cpu[fs_offset..][0..fragment.len];
+        @memcpy(fs_dst, fragment.bytes[0..fragment.len]);
+        try patchProgram(fs_dst, fragment, &bases);
         const usc_offset = i * 64;
         const sampler_va = sampler.gpu_va + i * 128;
         _ = r.buildTxfSampler(sampler.cpu[i * 128 ..]);
@@ -389,7 +437,7 @@ fn runPass(dev: *Device, target: *Resource, clear: ?hal.Color, draws: []const Dr
         if (fragment.input_count != 0) fs_usc.cpu[usc_offset + prefix + 21] |= 1;
         const ppp_offset = i * 256;
         const cf_offset = i * 256;
-        const cf_count = bindings(cf.cpu[cf_offset..], &vertex, fragment);
+        const cf_count = bindings(cf.cpu[cf_offset..], vertex, fragment);
         const ppp_len = r.buildPpp(ppp.cpu[ppp_offset..], @intCast(fs_usc.gpu_va + usc_offset - asahi.USC_EXEC_BASE));
         const state = ppp.cpu[ppp_offset..][0..ppp_len];
         if (draw.pipeline.blend.enable or !std.mem.allEqual(bool, &draw.pipeline.blend.write_mask, true)) {
@@ -489,6 +537,35 @@ test "depth tiling matches the Morton offset and round trips" {
     defer gpa.free(back);
     depthFromTiled(back, tiled, width, height, tiled_width);
     try std.testing.expectEqualSlices(u8, linear, back);
+}
+
+test "scratch sizes grow with the draw count and fit their address slots" {
+    try std.testing.expectEqual(@as(usize, PAGE), scratchSize(8, 1, 0, 0));
+    try std.testing.expectEqual(@as(usize, 2 * PAGE), scratchSize(0, 1, PAGE + 1, 0));
+    try std.testing.expectEqual(@as(usize, 5 * PAGE), scratchSize(8, 256, 0, 0));
+    try std.testing.expectEqual(@as(usize, PAGE), scratchSize(5, 256, 0, 0));
+    for (0..19) |i| {
+        try std.testing.expect(scratchSize(i, max_draws, 0, 0) <= slot_stride);
+        for (0..i) |j| try std.testing.expect(scratchVa(i) != scratchVa(j));
+    }
+}
+
+test "address patching writes both halves and leaves other bytes alone" {
+    var code: [32]u8 = @splat(0xaa);
+    patchAddress(code[8..], 0, 0x1122_3344_5566_7788);
+    try std.testing.expectEqual(@as(u32, 0x5566_7788), std.mem.readInt(u32, code[10..14], .little));
+    try std.testing.expectEqual(@as(u32, 0x1122_3344), std.mem.readInt(u32, code[18..22], .little));
+    try std.testing.expectEqual(@as(u8, 0xaa), code[9]);
+    try std.testing.expectEqual(@as(u8, 0xaa), code[14]);
+
+    var program: Program = .{};
+    program.uniform_patches[0] = .{ .offset = 0, .binding = 1, .byte_offset = 0 };
+    program.uniform_patch_count = 1;
+    var bytes: [16]u8 = @splat(0);
+    try std.testing.expectError(error.InvalidArgument, patchProgram(&bytes, &program, &.{ 0, 0 }));
+    try patchProgram(&bytes, &program, &.{ 0, 0x2_0000_1000 });
+    try std.testing.expectEqual(@as(u32, 0x1000), std.mem.readInt(u32, bytes[2..6], .little));
+    try std.testing.expectEqual(@as(u32, 2), std.mem.readInt(u32, bytes[10..14], .little));
 }
 
 test "seen set reports each item once" {
