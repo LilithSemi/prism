@@ -3235,6 +3235,101 @@ test "wide vertex: a rect with 8 varyings is drawn in full" {
     try expectWideRect(wide_fs_8, false);
 }
 
+const link_vs =
+    \\attribute vec2 aPos;
+    \\varying vec4 vA;
+    \\varying vec4 vB;
+    \\varying vec4 vC;
+    \\varying vec4 vD;
+    \\void main() {
+    \\    gl_Position = vec4(aPos, 0.0, 1.0);
+    \\    vA = vec4(0.1, 0.1, 0.1, 0.1);
+    \\    vB = vec4(0.2, 0.2, 0.2, 0.2);
+    \\    vC = vec4(0.3, 0.3, 0.3, 0.3);
+    \\    vD = vec4(0.4, 0.4, 0.4, 0.4);
+    \\}
+;
+
+const link_fs_all =
+    \\precision mediump float;
+    \\varying vec4 vA;
+    \\varying vec4 vB;
+    \\varying vec4 vC;
+    \\varying vec4 vD;
+    \\void main() {
+    \\    gl_FragColor = vec4(vA.x + vB.y + vC.z + vD.w + vA.w + vB.x + vC.y + vD.z, 0.0, 0.0, 1.0);
+    \\}
+;
+
+const link_fs_subset =
+    \\precision mediump float;
+    \\varying vec4 vC;
+    \\varying vec4 vD;
+    \\void main() {
+    \\    gl_FragColor = vec4(vC.x, vD.x, 0.0, 1.0);
+    \\}
+;
+
+/// Draws a full-target quad on a 64x32 target and copies the pixels to `out`.
+fn drawLinkQuad(fs_src: []const u8, out: []u8) !void {
+    const glsl = @import("../../glsl.zig");
+    const Device = @import("device.zig").Device;
+    const gpa = std.testing.allocator;
+    const vs_bytes = try glsl.compileForStage(gpa, link_vs, .vertex);
+    defer gpa.free(vs_bytes);
+    const fs_bytes = try glsl.compileForStage(gpa, fs_src, .fragment);
+    defer gpa.free(fs_bytes);
+    const dev = try Device.create(gpa, std.testing.io);
+    defer dev.deinit();
+    const vs = try dev.createShaderModule(.{ .stage = .vertex, .code = vs_bytes });
+    defer dev.destroyShaderModule(vs);
+    const fs = try dev.createShaderModule(.{ .stage = .fragment, .code = fs_bytes });
+    defer dev.destroyShaderModule(fs);
+    const attrs = [_]hal.VertexAttribute{.{ .location = 0, .format = .r32g32_float, .offset = 0 }};
+    const pipe = try dev.createPipeline(.{
+        .vertex = vs,
+        .fragment = fs,
+        .vertex_layout = .{ .stride = 8, .attributes = &attrs },
+        .color_format = .rgba8_unorm,
+    });
+    defer dev.destroyPipeline(pipe);
+    const vb = try dev.createResource(.{ .buffer = .{ .size = 6 * 8 } });
+    defer dev.destroyResource(vb);
+    putF32s(try dev.mapResource(vb), &.{ -1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1 });
+    const target = try dev.createResource(.{ .image = .{ .width = 64, .height = 32, .format = .rgba8_unorm } });
+    defer dev.destroyResource(target);
+    const ctx = try dev.createContext();
+    defer ctx.deinit();
+    const cb = try ctx.beginCommands();
+    defer cb.deinit();
+    try cb.setRenderTarget(target);
+    try cb.clear(.{ .r = 0, .g = 0, .b = 0, .a = 0 });
+    try cb.bindPipeline(pipe);
+    try cb.bindVertexBuffer(vb);
+    try cb.draw(6, 0);
+    try ctx.submit(cb);
+    @memcpy(out, (try dev.mapResource(target))[0..out.len]);
+}
+
+test "varyings: a fragment shader reading 4 vec4 varyings covers every pixel" {
+    var px: [64 * 32 * 4]u8 = undefined;
+    try drawLinkQuad(link_fs_all, &px);
+    for (0..64 * 32) |i| {
+        try std.testing.expectEqual(@as(u8, 255), px[i * 4 + 3]);
+        try std.testing.expect(px[i * 4] > 200);
+    }
+}
+
+test "varyings: a fragment shader declaring a subset reads the matching varyings" {
+    var px: [64 * 32 * 4]u8 = undefined;
+    try drawLinkQuad(link_fs_subset, &px);
+    for (0..64 * 32) |i| {
+        try std.testing.expectEqual(@as(u8, 255), px[i * 4 + 3]);
+        try std.testing.expect(@abs(@as(i32, px[i * 4]) - 77) <= 2);
+        try std.testing.expect(@abs(@as(i32, px[i * 4 + 1]) - 102) <= 2);
+    }
+}
+
 test "far plane: a vertex beyond the far plane is clipped" {
     const glsl = @import("../../glsl.zig");
     const Device = @import("device.zig").Device;

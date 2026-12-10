@@ -15,6 +15,10 @@ const target = @import("vulcan-target");
 /// `spirv_jit.jitFunction` returns.
 const JittedModule = target.native.JittedModule;
 
+/// The widened FS takes each input as a 16 byte vector in v0..v7. More inputs overflow
+/// the registers, so such an FS keeps the scalar path.
+const quad_register_inputs = 8;
+
 /// A real-SPIR-V graphics program: the JITed vertex + fragment shaders plus their
 /// interface metadata, built once at pipeline create and reused for every draw.
 /// Present only when both stages carried SPIR-V (the general path). Absent for the
@@ -191,6 +195,7 @@ pub const Pipeline = struct {
             .fs_has_sampler_fn = finfo.has_sampler_fn,
             .fs_writes_frag_depth = finfo.writes_frag_depth,
         };
+        linkVaryings(&self.program.?, vs_code, fs_code);
         // Resolve the FS "main" entry address once (the per-fragment caller reuses it).
         self.program.?.fs_entry = spirv_jit.mainEntry(&self.program.?.fs);
         self.gpa = gpa;
@@ -207,7 +212,8 @@ pub const Pipeline = struct {
         if (disable_quad_diag) return; // DIAG: force the scalar FS path
         var qfunc = spirv_jit.parseSpirv(gpa, fs_code) catch return;
         defer qfunc.deinit();
-        _ = spirv_jit.rewriteGraphicsQuad(&qfunc) catch return;
+        const qinfo = spirv_jit.rewriteGraphicsQuad(&qfunc) catch return;
+        if (qinfo.input_count > quad_register_inputs) return;
         var qcompiled = spirv_jit.jitFunction(gpa, &qfunc, "main") catch return;
         const qentry = spirv_jit.mainEntry(&qcompiled) orelse {
             qcompiled.deinit();
@@ -224,6 +230,97 @@ pub const Pipeline = struct {
         }
     }
 };
+
+const VaryingVar = struct { name: []const u8, location: u32 };
+
+/// Finds the named variable of `storage_class` (1 = Input, 3 = Output) whose Location range
+/// covers `location`. Both stages number locations independently, so only the name links them.
+fn varyingAt(code: []const u8, storage_class: u32, location: u32) ?VaryingVar {
+    var best: ?VaryingVar = null;
+    var at: usize = 5 * 4;
+    while (at + 4 <= code.len) {
+        const head = std.mem.readInt(u32, code[at..][0..4], .little);
+        const count: usize = head >> 16;
+        if (count == 0 or at + count * 4 > code.len) return null;
+        if (head & 0xffff == 59 and count >= 4 and wordAt(code, at, 3) == storage_class) {
+            const id = wordAt(code, at, 2);
+            if (decoratedLocation(code, id)) |loc| {
+                if (loc <= location and (best == null or loc > best.?.location)) {
+                    if (nameOf(code, id)) |name| best = .{ .name = name, .location = loc };
+                }
+            }
+        }
+        at += count * 4;
+    }
+    return best;
+}
+
+fn wordAt(code: []const u8, at: usize, index: usize) u32 {
+    return std.mem.readInt(u32, code[at + index * 4 ..][0..4], .little);
+}
+
+fn decoratedLocation(code: []const u8, id: u32) ?u32 {
+    var at: usize = 5 * 4;
+    while (at + 4 <= code.len) {
+        const head = std.mem.readInt(u32, code[at..][0..4], .little);
+        const count: usize = head >> 16;
+        if (count == 0 or at + count * 4 > code.len) return null;
+        if (head & 0xffff == 71 and count == 4 and wordAt(code, at, 1) == id and wordAt(code, at, 2) == 30) return wordAt(code, at, 3);
+        at += count * 4;
+    }
+    return null;
+}
+
+fn nameOf(code: []const u8, id: u32) ?[]const u8 {
+    var at: usize = 5 * 4;
+    while (at + 4 <= code.len) {
+        const head = std.mem.readInt(u32, code[at..][0..4], .little);
+        const count: usize = head >> 16;
+        if (count == 0 or at + count * 4 > code.len) return null;
+        if (head & 0xffff == 5 and count >= 3 and wordAt(code, at, 1) == id) {
+            const text = code[at + 8 .. at + count * 4];
+            return text[0 .. std.mem.indexOfScalar(u8, text, 0) orelse text.len];
+        }
+        at += count * 4;
+    }
+    return null;
+}
+
+/// Maps a fragment input location to the vertex output location with the same name.
+/// Returns the input location unchanged when either stage carries no names.
+fn linkedLocation(vs_code: []const u8, fs_code: []const u8, location: u32) u32 {
+    const input = varyingAt(fs_code, 1, location) orelse return location;
+    var at: usize = 5 * 4;
+    while (at + 4 <= vs_code.len) {
+        const head = std.mem.readInt(u32, vs_code[at..][0..4], .little);
+        const count: usize = head >> 16;
+        if (count == 0 or at + count * 4 > vs_code.len) break;
+        if (head & 0xffff == 59 and count >= 4 and wordAt(vs_code, at, 3) == 3) {
+            const id = wordAt(vs_code, at, 2);
+            const out_name = nameOf(vs_code, id) orelse "";
+            if (std.mem.eql(u8, out_name, input.name)) {
+                if (decoratedLocation(vs_code, id)) |loc| return loc + (location - input.location);
+            }
+        }
+        at += count * 4;
+    }
+    return location;
+}
+
+fn linkedIndex(vs_code: []const u8, fs_code: []const u8, index: u32) u32 {
+    if (index >= spirv_jit.FRAG_COORD_INPUT_BASE) return index;
+    return linkedLocation(vs_code, fs_code, index / 4) * 4 + index % 4;
+}
+
+/// Rewrites every varying index the FS reads from its own location numbering to the
+/// vertex stage numbering, matching the variables by name.
+fn linkVaryings(prog: *ShaderProgram, vs_code: []const u8, fs_code: []const u8) void {
+    for (prog.fs_input_slots[0..@min(prog.fs_inputs, prog.fs_input_slots.len)]) |*slot| slot.* = linkedIndex(vs_code, fs_code, slot.*);
+    for (prog.fs_grads[0..prog.fs_grad_count]) |*g| g.varying_index = linkedIndex(vs_code, fs_code, @intCast(g.varying_index));
+    for (&prog.fs_tex_coord_slots) |*s| {
+        if (s.*) |v| s.* = linkedIndex(vs_code, fs_code, v);
+    }
+}
 
 test "pipeline holds its shaders and layout" {
     var vs = ShaderModule{ .stage = .vertex, .vertex = .{ .position_attr = 0, .color_attr = 1 } };
