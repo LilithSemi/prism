@@ -1,5 +1,7 @@
 //! Scalar, straight-line GLSL vertex arithmetic lowered to native Valhall.
 //! The driver FAU header occupies words 0..17; binding 0 starts at word 18.
+//! Loads that a FAU word cannot serve read the uniform block from memory. The
+//! driver stores the 64-bit block address in the FAU pair at `memory_word`.
 const std = @import("std");
 const ir = @import("vulcan-ir");
 const F = ir.function;
@@ -17,13 +19,25 @@ pub const Program = struct {
     varying_size: u32 = 0,
     /// The program reads the zero-based instance index from the preloaded register.
     reads_instance_index: bool = false,
+    /// First FAU word of the uniform block address pair, or zero when no load
+    /// reads the block from memory.
+    memory_word: u8 = 0,
 
     pub fn deinit(self: Program, gpa: std.mem.Allocator) void {
         gpa.free(self.code);
         if (self.varying_code) |code| gpa.free(code);
     }
 };
-const Scalar = union(enum) { unknown, integer: i64, float: u32, fau: u8, pointer: usize, register: u6, instance };
+/// An `address` is a 64-bit block address in registers `reg` and `reg + 1`, plus a constant byte offset.
+const Scalar = union(enum) { unknown, integer: i64, float: u32, fau: u8, pointer: usize, register: u6, instance, address: struct { reg: u6, offset: usize } };
+/// First FAU word that binding 0 occupies.
+const user_fau_word = 18;
+/// Bytes of binding 0 that the FAU window holds when no load reads memory.
+const fau_window_bytes = 952;
+/// Last even FAU word that can start the block address pair.
+const last_memory_word = 254;
+/// Largest byte offset of a memory load immediate.
+const max_load_offset = std.math.maxInt(i16);
 /// `vulcan.gpu` builtin number of SPIR-V InstanceIndex.
 const instance_index_builtin = 33;
 /// Zero-based instance id in the vertex preload range R59 to R61.
@@ -95,6 +109,7 @@ pub fn compileWithMask(gpa: std.mem.Allocator, spirv: []const u8, varying_mask: 
     }
     var compiler = Compiler{ .gpa = gpa };
     defer compiler.code.deinit(gpa);
+    defer compiler.patches.deinit(gpa);
     var attributes: u16 = 0;
     var reads_instance_index = false;
     for (func.blockParams(block)) |param| {
@@ -143,12 +158,28 @@ pub fn compileWithMask(gpa: std.mem.Allocator, spirv: []const u8, varying_mask: 
                     const offset = std.math.add(i64, @intCast(left.pointer), right.integer) catch return error.Unsupported;
                     if (offset < 0) return error.Unsupported;
                     values[idx(result.?)] = .{ .pointer = @intCast(offset) };
+                } else if (left == .pointer and a.op == .add and (right == .register or right == .instance)) {
+                    if (left.pointer > max_load_offset or left.pointer % 4 != 0) return error.Unsupported;
+                    const index = try compiler.operand(right, 49);
+                    const pair = try compiler.allocPair();
+                    try compiler.emitPatched(shaddx(pair, index));
+                    values[idx(result.?)] = .{ .address = .{ .reg = pair, .offset = left.pointer } };
                 } else if (left == .integer and right == .integer) {
                     values[idx(result.?)] = .{ .integer = switch (a.op) {
                         .add => std.math.add(i64, left.integer, right.integer) catch return error.Unsupported,
                         .mul => std.math.mul(i64, left.integer, right.integer) catch return error.Unsupported,
                         else => return error.Unsupported,
                     } };
+                } else if (isI32(&func, result.?)) {
+                    const l = try compiler.operand(left, 48);
+                    const r = try compiler.operand(right, 49);
+                    const reg = try compiler.alloc();
+                    switch (a.op) {
+                        .add => try compiler.emit(destination(0xa0, reg) | l | (@as(u64, r) << 8)),
+                        .mul => try compiler.emit(destination(0xa0, reg) | l | (@as(u64, r) << 8) | (@as(u64, 0xa) << 16)),
+                        else => return error.Unsupported,
+                    }
+                    values[idx(result.?)] = .{ .register = reg };
                 } else {
                     if (!isF32(&func, result.?)) return error.Unsupported;
                     const l = try compiler.operand(left, 48);
@@ -243,10 +274,24 @@ pub fn compileWithMask(gpa: std.mem.Allocator, spirv: []const u8, varying_mask: 
             },
             .load => |load| {
                 const address = values[idx(load.ptr)];
-                if (address != .pointer or address.pointer % 4 != 0 or address.pointer >= 952 or load.mask != null or load.@"volatile" or !isF32(&func, result.?)) return error.Unsupported;
-                const word = 18 + address.pointer / 4;
-                values[idx(result.?)] = .{ .fau = @intCast(word) };
-                uniform_bytes = @max(uniform_bytes, address.pointer + 4);
+                if (load.mask != null or load.@"volatile" or !isF32(&func, result.?)) return error.Unsupported;
+                if (address == .address) {
+                    const reg = try compiler.alloc();
+                    try compiler.emit(load32(reg, address.address.reg, address.address.offset));
+                    try compiler.mov(58, 0xc0, @as(u64, 1) << 59);
+                    values[idx(result.?)] = .{ .register = reg };
+                } else if (address == .pointer and address.pointer % 4 == 0 and address.pointer >= fau_window_bytes) {
+                    if (address.pointer > max_load_offset) return error.Unsupported;
+                    const reg = try compiler.alloc();
+                    try compiler.emitPatched(load32(reg, 0x80, address.pointer));
+                    try compiler.mov(58, 0xc0, @as(u64, 1) << 59);
+                    values[idx(result.?)] = .{ .register = reg };
+                } else {
+                    if (address != .pointer or address.pointer % 4 != 0) return error.Unsupported;
+                    const word = user_fau_word + address.pointer / 4;
+                    values[idx(result.?)] = .{ .fau = @intCast(word) };
+                    uniform_bytes = @max(uniform_bytes, address.pointer + 4);
+                }
             },
             .store => |store| {
                 if (store.mask != null or store.@"volatile") return error.Unsupported;
@@ -263,10 +308,28 @@ pub fn compileWithMask(gpa: std.mem.Allocator, spirv: []const u8, varying_mask: 
             else => return error.Unsupported,
         }
         for (values, last_use) |*value, last| {
-            if (last == i + 1 and value.* == .register) {
-                compiler.used[value.register] = false;
-                value.* = .unknown;
+            if (last != i + 1) continue;
+            switch (value.*) {
+                .register => |reg| compiler.used[reg] = false,
+                .address => |address| {
+                    compiler.used[address.reg] = false;
+                    compiler.used[address.reg + 1] = false;
+                },
+                else => continue,
             }
+            value.* = .unknown;
+        }
+    }
+    var memory_word: u8 = 0;
+    if (compiler.patches.items.len != 0) {
+        const word = std.mem.alignForward(usize, user_fau_word + (uniform_bytes + 3) / 4, 2);
+        if (word > last_memory_word) return error.Unsupported;
+        memory_word = @intCast(word);
+        for (compiler.patches.items) |offset| {
+            const bytes = compiler.code.items[offset..][0..8];
+            const raw = std.mem.readInt(u64, bytes, .little);
+            const cleared = raw & ~(@as(u64, 0xff) | (@as(u64, 3) << 57));
+            std.mem.writeInt(u64, bytes, cleared | fauSource(word), .little);
         }
     }
     for (outputs[0..4]) |output| if (output == null) return error.Unsupported;
@@ -320,6 +383,7 @@ pub fn compileWithMask(gpa: std.mem.Allocator, spirv: []const u8, varying_mask: 
         .varying_mask = written_mask,
         .varying_size = varying_size,
         .reads_instance_index = reads_instance_index,
+        .memory_word = memory_word,
     };
 }
 
@@ -327,9 +391,20 @@ const Compiler = struct {
     gpa: std.mem.Allocator,
     code: std.ArrayList(u8) = .empty,
     used: [48]bool = @splat(false),
+    /// Code offsets of instructions whose address source is the block address pair.
+    patches: std.ArrayList(usize) = .empty,
     fn alloc(self: *Compiler) Error!u6 {
         for (&self.used, 0..) |*used, i| if (!used.*) {
             used.* = true;
+            return @intCast(i);
+        };
+        return error.Unsupported;
+    }
+    fn allocPair(self: *Compiler) Error!u6 {
+        var i: usize = 0;
+        while (i < self.used.len) : (i += 2) if (!self.used[i] and !self.used[i + 1]) {
+            self.used[i] = true;
+            self.used[i + 1] = true;
             return @intCast(i);
         };
         return error.Unsupported;
@@ -338,6 +413,10 @@ const Compiler = struct {
         var bytes: [8]u8 = undefined;
         std.mem.writeInt(u64, &bytes, raw, .little);
         try self.code.appendSlice(self.gpa, &bytes);
+    }
+    fn emitPatched(self: *Compiler, raw: u64) Error!void {
+        try self.patches.append(self.gpa, self.code.items.len);
+        try self.emit(raw);
     }
     fn mov(self: *Compiler, dest: u6, source: u8, extra: u64) Error!void {
         try self.emit(destination(0x91, dest) | source | extra);
@@ -348,6 +427,7 @@ const Compiler = struct {
     fn operand(self: *Compiler, value: Scalar, scratch: u6) Error!u6 {
         return switch (value) {
             .register => |reg| reg,
+            .instance => instance_register,
             .integer => |number| blk: {
                 try self.constant(scratch, @truncate(@as(u64, @bitCast(number))));
                 break :blk scratch;
@@ -369,6 +449,19 @@ const Compiler = struct {
 };
 fn destination(opcode: u64, reg: u6) u64 {
     return (opcode << 48) | ((@as(u64, reg) | 0xc0) << 40);
+}
+/// Source byte and FAU page bits for the 64-bit FAU pair that starts at `word`.
+fn fauSource(word: usize) u64 {
+    return 0x80 | (word % 64) | (@as(u64, word / 64) << 57);
+}
+/// SHADDX.u64 pair, FAU pair, zero-extended `index` register. The FAU source is patched later.
+fn shaddx(pair: u6, index: u8) u64 {
+    return destination(0x1a3, pair) | 0x80 | (@as(u64, index) << 8) | (@as(u64, 7) << 16) | (@as(u64, 0x20) << 24);
+}
+/// LOAD.i32 into `dest` from the 64-bit address in register `address` plus `offset`.
+fn load32(dest: u6, address: u8, offset: usize) u64 {
+    return (@as(u64, 0x60) << 48) | address | (@as(u64, offset) << 8) | (@as(u64, 3) << 27) |
+        (@as(u64, 1) << 33) | (@as(u64, 1) << 39) | ((@as(u64, dest) | 0x80) << 40);
 }
 fn idx(value: Value) usize {
     return @backingInt(value);
@@ -458,4 +551,157 @@ test "a vertex shader reads the instance index from register 61" {
         }
     }
     try std.testing.expect(found);
+}
+
+/// Interprets the integer and load instructions that the block address path emits.
+/// Every other instruction is skipped. `loads` receives the float index of each load.
+const Probe = struct {
+    registers: [64]u32 = @splat(0),
+    base: u64,
+    memory_word: u8,
+    loads: std.ArrayList(u32) = .empty,
+
+    fn source(self: *const Probe, byte: u64) u32 {
+        return if (byte == 0xc0) 0 else self.registers[byte & 0x3f];
+    }
+
+    fn address(self: *const Probe, byte: u64) u64 {
+        if (byte & 0x80 != 0 and byte != 0xc0) {
+            std.debug.assert(byte & 0x3f == self.memory_word % 64);
+            return self.base;
+        }
+        return self.registers[byte & 0x3f] | (@as(u64, self.registers[(byte & 0x3f) + 1]) << 32);
+    }
+
+    fn run(self: *Probe, gpa: std.mem.Allocator, code: []const u8, instance: u32) !void {
+        self.registers[instance_register] = instance;
+        var offset: usize = 0;
+        while (offset < code.len) : (offset += 8) {
+            const raw = std.mem.readInt(u64, code[offset..][0..8], .little);
+            const opcode = (raw >> 48) & 0x1ff;
+            const dest: usize = @intCast((raw >> 40) & 0x3f);
+            const a = self.source(raw & 0xff);
+            const b = self.source((raw >> 8) & 0xff);
+            switch (opcode) {
+                0x110 => self.registers[dest] = @truncate(raw >> 8),
+                0x91 => self.registers[dest] = a,
+                0xa0 => self.registers[dest] = if ((raw >> 16) & 0xf == 0xa) a *% b else a +% b,
+                0x150, 0x158 => {
+                    const signed = opcode == 0x158;
+                    const order: std.math.Order = if (signed)
+                        std.math.order(@as(i32, @bitCast(a)), @as(i32, @bitCast(b)))
+                    else
+                        std.math.order(a, b);
+                    const hit = switch ((raw >> 32) & 7) {
+                        0 => order == .eq,
+                        1 => order == .gt,
+                        2 => order != .lt,
+                        3 => order != .eq,
+                        4 => order == .lt,
+                        5 => order != .gt,
+                        else => unreachable,
+                    };
+                    self.registers[dest] = self.source(if (hit) (raw >> 16) & 0xff else (raw >> 24) & 0xff);
+                },
+                0x1a3 => {
+                    std.debug.assert(raw & 0xff == fauSource(self.memory_word) & 0xff);
+                    std.debug.assert((raw >> 57) & 3 == self.memory_word / 64);
+                    const sum = self.base +% (@as(u64, b) << @intCast((raw >> 20) & 7));
+                    self.registers[dest] = @truncate(sum);
+                    self.registers[dest + 1] = @truncate(sum >> 32);
+                },
+                0x60 => {
+                    const imm: i16 = @bitCast(@as(u16, @truncate(raw >> 8)));
+                    const target = self.address(raw & 0xff) +% @as(u64, @bitCast(@as(i64, imm)));
+                    try self.loads.append(gpa, @intCast((target - self.base) / 4));
+                    self.registers[dest] = 0;
+                },
+                else => {},
+            }
+        }
+    }
+};
+
+fn expectIndexedLoads(gpa: std.mem.Allocator, program: Program, instance: u32, expected: []const u32) !void {
+    var probe = Probe{ .base = 0x2_0000_0000, .memory_word = program.memory_word };
+    defer probe.loads.deinit(gpa);
+    try probe.run(gpa, program.code, instance);
+    try std.testing.expectEqualSlices(u32, expected, probe.loads.items);
+}
+
+const instanced_source =
+    \\uniform vec4 uInstance[512];
+    \\void main() {
+    \\    int i = gl_InstanceIndex * 4;
+    \\    vec4 r0 = uInstance[i];
+    \\    vec4 r3 = uInstance[i + 3];
+    \\    gl_Position = r0 + r3;
+    \\}
+;
+
+test "memory load encodings match the Valhall assembler" {
+    // Words from Mesa's Valhall assembler for the same operands.
+    try std.testing.expectEqual(@as(u64, 0x00a0_c500_0000_313d), destination(0xa0, 5) | 61 | (@as(u64, 49) << 8));
+    try std.testing.expectEqual(@as(u64, 0x00a0_c500_000a_313d), destination(0xa0, 5) | 61 | (@as(u64, 49) << 8) | (@as(u64, 0xa) << 16));
+    try std.testing.expectEqual(@as(u64, 0x01a3_c400_2007_0694), shaddx(4, 6) | fauSource(20));
+    try std.testing.expectEqual(@as(u64, 0x07a3_ee00_2007_30be), shaddx(46, 48) | fauSource(254));
+    try std.testing.expectEqual(@as(u64, 0x0060_8982_1800_2404), load32(9, 4, 36));
+    try std.testing.expectEqual(@as(u64, 0x0060_af82_1804_0094), load32(47, 0x80, 1024) | fauSource(20));
+    try std.testing.expectEqual(@as(u64, 0x0660_8382_187f_fcbe), load32(3, 0x80, 32764) | fauSource(254));
+}
+
+test "a vertex shader indexes a uniform array by instance from memory" {
+    const gpa = std.testing.allocator;
+    const glsl = @import("../../glsl.zig");
+    var compiled = try glsl.compileForStageWithLayout(gpa, instanced_source, .vertex);
+    defer compiled.deinit(gpa);
+    const program = try compile(gpa, compiled.spirv);
+    defer program.deinit(gpa);
+    try std.testing.expect(program.reads_instance_index);
+    // No static load reads the block, so the address pair follows the header.
+    try std.testing.expectEqual(@as(usize, 0), program.uniform_bytes);
+    try std.testing.expectEqual(@as(u8, 18), program.memory_word);
+
+    var loads: usize = 0;
+    var offset: usize = 0;
+    while (offset < program.code.len) : (offset += 8) {
+        if ((std.mem.readInt(u64, program.code[offset..][0..8], .little) >> 48) & 0x1ff == 0x60) loads += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 8), loads);
+
+    // Instance 3 reads vec4 12 and 15. An index past the end reads the last vec4.
+    try expectIndexedLoads(gpa, program, 3, &.{ 48, 49, 50, 51, 60, 61, 62, 63 });
+    try expectIndexedLoads(gpa, program, 0, &.{ 0, 1, 2, 3, 12, 13, 14, 15 });
+    try expectIndexedLoads(gpa, program, 127, &.{ 2032, 2033, 2034, 2035, 2044, 2045, 2046, 2047 });
+    try expectIndexedLoads(gpa, program, 200, &.{ 2044, 2045, 2046, 2047, 2044, 2045, 2046, 2047 });
+    // A negative index clamps to the first vec4.
+    try expectIndexedLoads(gpa, program, @bitCast(@as(i32, -5)), &.{ 0, 1, 2, 3, 0, 1, 2, 3 });
+}
+
+test "a constant offset beyond the FAU window reads memory" {
+    const gpa = std.testing.allocator;
+    const glsl = @import("../../glsl.zig");
+    var compiled = try glsl.compileForStageWithLayout(gpa,
+        \\uniform float pad[300];
+        \\uniform float far;
+        \\void main() { gl_Position = vec4(far, pad[0], 0.0, 1.0); }
+    , .vertex);
+    defer compiled.deinit(gpa);
+    const program = try compile(gpa, compiled.spirv);
+    defer program.deinit(gpa);
+    // pad[0] stays a FAU word. The address pair follows it.
+    try std.testing.expectEqual(@as(usize, 4), program.uniform_bytes);
+    try std.testing.expectEqual(@as(u8, 20), program.memory_word);
+    try expectIndexedLoads(gpa, program, 0, &.{300});
+}
+
+test "a vertex shader without memory loads keeps the FAU path" {
+    const gpa = std.testing.allocator;
+    const glsl = @import("../../glsl.zig");
+    var compiled = try glsl.compileForStageWithLayout(gpa, "uniform vec4 c; void main() { gl_Position = c; }", .vertex);
+    defer compiled.deinit(gpa);
+    const program = try compile(gpa, compiled.spirv);
+    defer program.deinit(gpa);
+    try std.testing.expectEqual(@as(u8, 0), program.memory_word);
+    try std.testing.expectEqual(@as(usize, 16), program.uniform_bytes);
 }

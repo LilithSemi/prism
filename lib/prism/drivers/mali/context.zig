@@ -248,6 +248,7 @@ pub const Context = struct {
                     .stride = planned.pipeline.stride,
                     .attributes = planned.pipeline.attributes[0..planned.pipeline.attribute_count],
                     .vertex_uniforms = planned.uniforms[0],
+                    .vertex_memory_word = planned.pipeline.vertex_memory_word,
                     .varying_size = planned.pipeline.varying_size,
                     .fragment_uniforms = planned.uniforms[1],
                 };

@@ -26,6 +26,8 @@ pub const Pipeline = struct {
     attributes: [16]hal.VertexAttribute = undefined,
     attribute_count: u8 = 0,
     vertex_uniform_bytes: usize = 0,
+    /// First FAU word of the uniform block address pair, or zero.
+    vertex_memory_word: u8 = 0,
     fragment_uniform_bytes: usize = 0,
     varying_size: ?u32 = null,
     instance_stride: u32 = 0,
@@ -131,6 +133,7 @@ fn createProgrammable(session: *mali.Session, gpa: std.mem.Allocator, desc: hal.
         .depth = desc.depth,
         .attribute_count = @intCast(desc.vertex_layout.attributes.len),
         .vertex_uniform_bytes = program.uniform_bytes,
+        .vertex_memory_word = program.memory_word,
         .fragment_uniform_bytes = fragment.uniform_bytes,
         .varying_size = if (fragment.uses_varyings) program.varying_size else 0,
         .instance_stride = desc.vertex_layout.instance_stride,

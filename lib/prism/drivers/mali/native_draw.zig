@@ -28,10 +28,12 @@ pub const Cache = struct {
     depth: ?mali.NativeGraphicsPipeline = null,
     depth_clear: ?mali.NativeGraphicsPipeline = null,
     state: ?mali.Bo = null,
+    uniforms: ?mali.Bo = null,
     commands: ?mali.CommandBuffer = null,
 
     pub fn deinit(self: *Cache, session: *session_mod.Session) void {
         if (self.commands) |*command| session.destroyCommandBuffer(command);
+        if (self.uniforms) |bo| session.freeBo(bo);
         if (self.state) |bo| session.freeBo(bo);
         if (self.depth_clear) |*pipeline| pipeline.deinit(session);
         if (self.depth) |*pipeline| pipeline.deinit(session);
@@ -83,6 +85,14 @@ pub const Cache = struct {
         return fresh;
     }
 
+    fn uniformBuffer(self: *Cache, session: *session_mod.Session, size: u64) Error!mali.Bo {
+        if (self.uniforms) |bo| if (bo.size >= size) return bo;
+        const fresh = try session.allocBo(size, .{});
+        if (self.uniforms) |old| session.freeBo(old);
+        self.uniforms = fresh;
+        return fresh;
+    }
+
     fn commandBuffer(self: *Cache, session: *session_mod.Session, size: u64) Error!*mali.CommandBuffer {
         if (self.commands == null or self.commands.?.bo.size < size) {
             const fresh = try session.createCommandBuffer(size);
@@ -131,6 +141,8 @@ pub const Draw = struct {
     /// Default-block ABI: vertex binding 0, fragment binding 1. User words
     /// follow the fixed driver FAU header in each stage's push block.
     vertex_uniforms: []const u8 = &.{},
+    /// First FAU word of the pair that receives the GPU address of a copy of `vertex_uniforms`, or zero.
+    vertex_memory_word: u8 = 0,
     varying_size: ?u32 = null,
     fragment_uniforms: []const u8 = &.{},
 };
@@ -225,7 +237,9 @@ fn drawBatchClear(
         if (draw.depth_target) |target| {
             if (depth_target == null or target.bo.gpu_va != depth_target.?.bo.gpu_va) return error.InvalidImage;
         } else if (depth_target != null) return error.InvalidImage;
-        if (draw.vertex_uniforms.len > 952 or draw.fragment_uniforms.len > 992 or
+        if (draw.vertex_memory_word != 0 and (draw.vertex_memory_word < 18 or draw.vertex_memory_word > 254 or draw.vertex_memory_word % 2 != 0))
+            return error.InvalidImage;
+        if ((draw.vertex_memory_word == 0 and draw.vertex_uniforms.len > 952) or draw.fragment_uniforms.len > 992 or
             draw.vertex_uniforms.len % 4 != 0 or draw.fragment_uniforms.len % 4 != 0)
             return error.InvalidImage;
         if (draw.vertex_count == 0 or draw.vertex_count % 3 != 0 or draw.instance_count == 0 or
@@ -261,6 +275,14 @@ fn drawBatchClear(
     const state_size = std.math.mul(u64, draw_count, state_stride) catch return error.InvalidImage;
     const state = try cache.stateBuffer(session, state_size);
     @memset(state.cpu[0..@intCast(state_size)], 0);
+
+    // Each draw that reads its uniform block from memory gets a 64-byte aligned copy.
+    var memory_size: u64 = 0;
+    for (draws) |draw| {
+        if (draw.vertex_memory_word != 0) memory_size += std.mem.alignForward(u64, @max(draw.vertex_uniforms.len, 4), 64);
+    }
+    const memory: ?mali.Bo = if (memory_size != 0) try cache.uniformBuffer(session, memory_size) else null;
+    var memory_next: u64 = 0;
 
     // Match PanVK's v10 vertex driver set exactly: 16 attribute descriptors,
     // one dummy sampler, then vertex-buffer descriptors. IDVS validates this
@@ -394,7 +416,15 @@ fn drawBatchClear(
             copyWords(state_cpu, texture_plane_offset + slot * 32, &plane.words);
         };
         copyWords(state_cpu, vertex_fau_offset, &vertex_fau);
-        @memcpy(state_cpu[vertex_fau_offset + @sizeOf(@TypeOf(vertex_fau)) ..][0..draw.vertex_uniforms.len], draw.vertex_uniforms);
+        const vertex_fau_bytes = if (draw.vertex_memory_word != 0) @min(draw.vertex_uniforms.len, (draw.vertex_memory_word - 18) * @as(usize, 4)) else draw.vertex_uniforms.len;
+        @memcpy(state_cpu[vertex_fau_offset + @sizeOf(@TypeOf(vertex_fau)) ..][0..vertex_fau_bytes], draw.vertex_uniforms[0..vertex_fau_bytes]);
+        if (draw.vertex_memory_word != 0) {
+            const offset = memory_next;
+            memory_next += std.mem.alignForward(u64, @max(draw.vertex_uniforms.len, 4), 64);
+            @memcpy(memory.?.cpu[@intCast(offset)..][0..draw.vertex_uniforms.len], draw.vertex_uniforms);
+            const address = memory.?.gpu_va + offset;
+            std.mem.writeInt(u64, state_cpu[vertex_fau_offset + @as(usize, draw.vertex_memory_word) * 4 ..][0..8], address, .little);
+        }
         // Fixed-function RGBA8 blend descriptors captured from Mesa 26.2
         // PanVK. The alpha mode is PhantomUI's SRC_ALPHA / ONE_MINUS_SRC_ALPHA
         // RGB and ONE / ONE_MINUS_SRC_ALPHA alpha equation.
@@ -477,7 +507,7 @@ fn drawBatchClear(
         const pipeline = draw.pipeline;
         try vt.move48(0, state_va + vertexResourceOffset(draw) + 4);
         try vt.move48(4, state_va + fragment_resource_offset + 4);
-        try vt.move64(8, state_va + vertex_fau_offset | (fauCount(72, draw.vertex_uniforms.len) << 56));
+        try vt.move64(8, state_va + vertex_fau_offset | (fauCount(72, vertexFauBytes(draw)) << 56));
         try vt.move64(12, state_va + fragment_fau_offset | (fauCount(32, draw.fragment_uniforms.len) << 56));
         try vt.move48(16, pipeline.vertex_spd_va);
         try vt.move48(18, pipeline.varying_spd_va);
@@ -684,6 +714,12 @@ test "Mali native front and back culling reverse with the declared front face" {
     try std.testing.expectEqual(red[0], red[3]);
     try std.testing.expectEqual(red[1], red[2]);
     try std.testing.expectEqualSlices(u8, &.{ 0, 255, 255, 0 }, &red);
+}
+
+/// User bytes the vertex FAU range covers, up to the end of the block address pair.
+fn vertexFauBytes(draw: Draw) usize {
+    if (draw.vertex_memory_word != 0) return (@as(usize, draw.vertex_memory_word) + 2 - 18) * 4;
+    return draw.vertex_uniforms.len;
 }
 
 // Hardware FAU counts are in 64-bit units. State BOs are zero-initialized,
