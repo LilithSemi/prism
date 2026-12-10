@@ -146,10 +146,12 @@ pub const Context = struct {
             },
             .clear => |c| {
                 const t = target orelse return error.InvalidArgument;
-                try self.finishPass(t, clear_color, draws.items, depth, execute);
-                if (depth) |*d| d.clear = null;
+                if (draws.items.len != 0) {
+                    try self.finishPass(t, clear_color, draws.items, depth, execute);
+                    if (depth) |*d| d.clear = null;
+                    draws.clearRetainingCapacity();
+                }
                 clear_color = c;
-                draws.clearRetainingCapacity();
             },
             .bind_pipeline => |p| pipeline = @ptrCast(@alignCast(p)),
             .bind_vertex_buffer => |v| vertex = v,
@@ -220,6 +222,7 @@ pub const Context = struct {
         // target.width/height). clearColorTo writes `c` to the target BO (its
         // gpu_va + size) on the GPU.
         self.dev.scratch.release(self.dev);
+        if (output.cache.beforeGpu()) asahi.cleanToPoC(output.bo.cpu);
         asahi.clearColorTo(
             &self.dev.dev,
             self.dev.vm_id,
@@ -230,13 +233,15 @@ pub const Context = struct {
             target.height,
             if (target.format == .bgra8_unorm) .{ c.b, c.g, c.r, c.a } else .{ c.r, c.g, c.b, c.a },
         ) catch |e| return aserr(e);
-        asahi.cleanInvalidateToPoC(output.bo.cpu);
+        output.cache.afterGpuWrite();
         if (temporary != null) {
             const row = @as(usize, target.width) * 4;
+            asahi.cleanInvalidateToPoC(output.bo.cpu);
             for (0..target.height) |y| {
                 @memcpy(target.bo.cpu[y * row ..][0..row], output.bo.cpu[y * width * 4 ..][0..row]);
             }
             asahi.cleanToPoC(target.bo.cpu);
+            target.cache = .{ .cpu_dirty = false, .gpu_dirty = false };
         }
     }
 
@@ -271,7 +276,7 @@ pub const Context = struct {
         const src: *Resource = @ptrCast(@alignCast(source));
         if (src.kind != .image) return error.InvalidArgument;
         if (!surf.dmabuf_off and try self.presentDmabuf(surf, src)) return;
-        asahi.cleanInvalidateToPoC(src.bo.cpu);
+        if (src.cache.beforeCpuRead()) asahi.cleanInvalidateToPoC(src.bo.cpu);
 
         // The GPU wrote the source framebuffer (the clear's fence already flushed
         // it to memory). CPU-blit it into the platform surface's current buffer.

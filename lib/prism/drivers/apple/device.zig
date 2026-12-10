@@ -170,6 +170,7 @@ pub const Device = struct {
         // leak the BO until the fd closes. The caller is responsible for not
         // destroying a resource the GPU is still using (the clear's fence has
         // already flushed by the time the HAL hands control back).
+        if (self.scratch.depth_owner == r) self.scratch.depth_owner = null;
         if (r.dma_fd) |fd| _ = std.os.linux.close(fd);
         if (r.export_bo) |bo| self.dev.freeBo(self.vm_id, bo);
         self.dev.freeBo(self.vm_id, r.bo);
@@ -183,9 +184,11 @@ pub const Device = struct {
     }
 
     fn mapResource(ptr: *anyopaque, resource: *hal.Resource) hal.Error![]u8 {
-        _ = ptr;
+        const self: *Device = @ptrCast(@alignCast(ptr));
         const r: *Resource = @ptrCast(@alignCast(resource));
+        self.scratch.flushDepth(r);
         asahi.cleanInvalidateToPoC(r.bo.cpu);
+        r.cache.mapped();
         // allocBo already CPU-mapped the BO (held for the resource's life, like
         // the nvidia driver). Expose the logical size.
         const want = r.byte_size;
@@ -211,9 +214,10 @@ pub const Device = struct {
         const tight = r.width * bpp;
         const pitch = dmabuf.alignedPitch(r.width, bpp);
 
-        asahi.cleanInvalidateToPoC(r.bo.cpu);
+        if (r.cache.beforeGpu()) asahi.cleanToPoC(r.bo.cpu);
         var source = r.bo;
         if (pitch != tight) {
+            if (r.cache.beforeCpuRead()) asahi.cleanInvalidateToPoC(r.bo.cpu);
             if (r.export_bo == null) {
                 const size = dmabuf.exportSize(pitch, r.height);
                 const va = self.reserveVa(size);

@@ -70,6 +70,10 @@ fn patchProgram(code: []u8, program: *const Program, bases: []const u64) hal.Err
 
 pub const Depth = struct { resource: *Resource, clear: ?f32 };
 
+/// OPTIONAL: keep the tiled depth between passes and write it back to the linear
+/// image only when the CPU asks for that image. Set to false to write back after every pass.
+const lazy_depth_readback = true;
+
 fn depthOffset(x: usize, y: usize, width: usize) usize {
     var morton: usize = 0;
     for (0..6) |i| {
@@ -115,35 +119,34 @@ fn depthFromTiled(linear: []u8, tiled: []const u8, width: usize, height: usize, 
     }
 }
 
-/// Identity set used to run each cache clean or texture upload once per pass.
-const SeenSet = struct {
-    items: [512]*const anyopaque = undefined,
-    len: usize = 0,
-
-    /// Returns true when `item` was not in the set. A full set reports every new item as unseen.
-    fn add(self: *SeenSet, item: *const anyopaque) bool {
-        for (self.items[0..self.len]) |seen| if (seen == item) return false;
-        if (self.len < self.items.len) {
-            self.items[self.len] = item;
-            self.len += 1;
-        }
-        return true;
-    }
-};
-
 /// Render infrastructure buffers kept between passes. Every pass waits for the
 /// GPU before it returns, so the next pass can write into the same buffers.
 pub const Scratch = struct {
     bos: [19]?asahi.Bo = @splat(null),
     depth: ?asahi.Bo = null,
+    /// Image whose newest depth is in `depth` while its own linear copy is stale.
+    depth_owner: ?*Resource = null,
 
     pub fn release(self: *Scratch, dev: *Device) void {
         for (&self.bos) |*slot| if (slot.*) |bo| {
             dev.dev.freeBo(dev.vm_id, bo);
             slot.* = null;
         };
+        self.flushDepth(null);
         if (self.depth) |bo| dev.dev.freeBo(dev.vm_id, bo);
         self.depth = null;
+    }
+
+    /// Write the tiled depth back to the linear copy of its owner. With `only` set,
+    /// this runs when that image owns the depth.
+    pub fn flushDepth(self: *Scratch, only: ?*Resource) void {
+        const owner = self.depth_owner orelse return;
+        if (only != null and only.? != owner) return;
+        const bo = self.depth orelse return;
+        asahi.cleanInvalidateToPoC(bo.cpu);
+        depthFromTiled(owner.bo.cpu, bo.cpu, owner.width, owner.height, std.mem.alignForward(u32, owner.width, 64));
+        asahi.cleanToPoC(owner.bo.cpu);
+        self.depth_owner = null;
     }
 
     fn acquire(self: *Scratch, dev: *Device, index: usize, size: usize, va: u64) hal.Error!asahi.Bo {
@@ -166,6 +169,7 @@ pub const Scratch = struct {
     fn acquireDepth(self: *Scratch, dev: *Device, size: usize) hal.Error!asahi.Bo {
         if (self.depth) |bo| {
             if (bo.size == size) return bo;
+            self.flushDepth(null);
             dev.dev.freeBo(dev.vm_id, bo);
             self.depth = null;
         }
@@ -323,11 +327,13 @@ fn runPass(dev: *Device, target: *Resource, clear: ?hal.Color, draws: []const Dr
     const depth_bo = if (depth != null) try dev.scratch.acquireDepth(dev, @as(usize, depth_width) * depth_height * 4) else null;
     if (depth) |d| {
         const bo = depth_bo.?;
-        asahi.cleanInvalidateToPoC(d.resource.bo.cpu);
-        if (d.clear == null) {
-            depthToTiled(bo.cpu, d.resource.bo.cpu, target.width, target.height, depth_width);
+        if (dev.scratch.depth_owner != d.resource) {
+            dev.scratch.flushDepth(null);
+            if (d.clear == null) {
+                depthToTiled(bo.cpu, d.resource.bo.cpu, target.width, target.height, depth_width);
+                asahi.cleanToPoC(bo.cpu);
+            }
         }
-        asahi.cleanToPoC(bo.cpu);
     }
 
     const bg_texture = draws.len * 256;
@@ -342,12 +348,14 @@ fn runPass(dev: *Device, target: *Resource, clear: ?hal.Color, draws: []const Dr
     if (clear) |color| {
         _ = r.buildBgClearShaderColor(bg_code.cpu, if (target.format == .bgra8_unorm) .{ color.b, color.g, color.r, color.a } else .{ color.r, color.g, color.b, color.a });
         _ = r.buildBgUsc(bg_usc.cpu, @intCast(bg_code.gpu_va - asahi.USC_EXEC_BASE), 8);
+        if (temporary == null and target.cache.beforeGpu()) asahi.cleanToPoC(target.bo.cpu);
     } else {
         if (temporary != null) {
             const row = @as(usize, target.width) * 4;
+            if (target.cache.beforeCpuRead()) asahi.cleanInvalidateToPoC(target.bo.cpu);
             for (0..target.height) |y| @memcpy(output.bo.cpu[y * stride ..][0..row], target.bo.cpu[y * row ..][0..row]);
         }
-        asahi.cleanToPoC(output.bo.cpu);
+        if (output.cache.beforeGpu()) asahi.cleanToPoC(output.bo.cpu);
         const program = @import("graphics.zig").Program.backgroundLoad();
         @memcpy(bg_code.cpu[0..program.len], program.bytes[0..program.len]);
         var physical = target.*;
@@ -368,7 +376,6 @@ fn runPass(dev: *Device, target: *Resource, clear: ?hal.Color, draws: []const Dr
 
     var vs_offset: usize = 0;
     var fs_offset: usize = 0;
-    var cleaned: SeenSet = .{};
     var staged: [16]struct { image: *Resource, va: u64 } = undefined;
     var staged_count: usize = 0;
     // A clear/zero-vertex pass still requires a valid barrier + terminate stream.
@@ -383,7 +390,7 @@ fn runPass(dev: *Device, target: *Resource, clear: ?hal.Color, draws: []const Dr
         var bases: [8]u64 = @splat(0);
         for (draw.uniforms, 0..) |resource, binding| if (resource) |res| {
             bases[binding] = res.bo.gpu_va;
-            if (cleaned.add(res)) asahi.cleanToPoC(res.bo.cpu);
+            if (res.cache.beforeGpu()) asahi.cleanToPoC(res.bo.cpu);
         };
         const vs_dst = vs_code.cpu[vs_offset..][0..vertex.len];
         @memcpy(vs_dst, vertex.bytes[0..vertex.len]);
@@ -399,7 +406,7 @@ fn runPass(dev: *Device, target: *Resource, clear: ?hal.Color, draws: []const Dr
             const image: *Resource = @ptrCast(@alignCast(b.image));
             const image_stride = std.mem.alignForward(u32, image.width * 4, 16);
             var image_va = image.bo.gpu_va;
-            if (cleaned.add(image)) asahi.cleanToPoC(image.bo.cpu);
+            if (image.cache.beforeGpu()) asahi.cleanToPoC(image.bo.cpu);
             const tiled = image.desc.image.mip_levels > 1;
             const mip_layout = @import("texture.zig").layout(image.width, image.height, image.desc.image.mip_levels);
             const staged_va: ?u64 = for (staged[0..staged_count]) |entry| {
@@ -414,6 +421,7 @@ fn runPass(dev: *Device, target: *Resource, clear: ?hal.Color, draws: []const Dr
                     return error.OutOfMemory;
                 };
                 const res: *Resource = @ptrCast(@alignCast(upload));
+                if (image.cache.beforeCpuRead()) asahi.cleanInvalidateToPoC(image.bo.cpu);
                 if (tiled) {
                     @import("texture.zig").upload(res.bo.cpu, image.bo.cpu, mip_layout);
                 } else for (0..image.height) |y| @memcpy(res.bo.cpu[y * image_stride ..][0 .. image.width * 4], image.bo.cpu[y * image.width * 4 ..][0 .. image.width * 4]);
@@ -480,7 +488,7 @@ fn runPass(dev: *Device, target: *Resource, clear: ?hal.Color, draws: []const Dr
         stream_len += n - 8;
         vs_offset += vertex.len;
         fs_offset += fragment.len;
-        if (draw.vertex) |v| if (cleaned.add(v)) asahi.cleanToPoC(v.bo.cpu);
+        if (draw.vertex) |v| if (v.cache.beforeGpu()) asahi.cleanToPoC(v.bo.cpu);
     }
     put(vdm.cpu, stream_len, 6 << 29);
     stream_len += 4;
@@ -503,17 +511,17 @@ fn runPass(dev: *Device, target: *Resource, clear: ?hal.Color, draws: []const Dr
     const signals = [_]asahi.uapi.drm_asahi_sync{asahi.Device.binarySync(sync)};
     dev.dev.submit(dev.queue_id, command[0..cmd_len], &.{}, &signals) catch |e| return aserr(e);
     dev.dev.syncobjWait(&.{sync}, 1_000_000_000) catch |e| return aserr(e);
-    asahi.cleanInvalidateToPoC(output.bo.cpu);
+    output.cache.afterGpuWrite();
     if (depth) |d| {
-        const bo = depth_bo.?;
-        asahi.cleanInvalidateToPoC(bo.cpu);
-        depthFromTiled(d.resource.bo.cpu, bo.cpu, target.width, target.height, depth_width);
-        asahi.cleanToPoC(d.resource.bo.cpu);
+        dev.scratch.depth_owner = d.resource;
+        if (!lazy_depth_readback) dev.scratch.flushDepth(null);
     }
     if (temporary != null) {
         const row = @as(usize, target.width) * 4;
+        if (output.cache.beforeCpuRead()) asahi.cleanInvalidateToPoC(output.bo.cpu);
         for (0..target.height) |y| @memcpy(target.bo.cpu[y * row ..][0..row], output.bo.cpu[y * stride ..][0..row]);
         asahi.cleanToPoC(target.bo.cpu);
+        target.cache = .{ .cpu_dirty = false, .gpu_dirty = false };
     }
 }
 
@@ -566,14 +574,4 @@ test "address patching writes both halves and leaves other bytes alone" {
     try patchProgram(&bytes, &program, &.{ 0, 0x2_0000_1000 });
     try std.testing.expectEqual(@as(u32, 0x1000), std.mem.readInt(u32, bytes[2..6], .little));
     try std.testing.expectEqual(@as(u32, 2), std.mem.readInt(u32, bytes[10..14], .little));
-}
-
-test "seen set reports each item once" {
-    var set: SeenSet = .{};
-    var a: u8 = 0;
-    var b: u8 = 0;
-    try std.testing.expect(set.add(&a));
-    try std.testing.expect(!set.add(&a));
-    try std.testing.expect(set.add(&b));
-    try std.testing.expect(!set.add(&b));
 }
