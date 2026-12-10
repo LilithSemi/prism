@@ -851,7 +851,7 @@ pub const Context = struct {
         const semp: *volatile u32 = @ptrCast(@alignCast(self.sem.bytes.ptr));
         semp.* = 0;
         self.queue.submit(self.pbuf.va, s.dwords());
-        try waitFence(self.dev.io, semp);
+        try gpumem.waitSemaphore(self.dev.io, semp, FENCE);
         return @as(usize, cap.vertex_count) * total * 4;
     }
 
@@ -1099,7 +1099,7 @@ pub const Context = struct {
                     const fsem: *volatile u32 = @ptrCast(@alignCast(self.sem.bytes.ptr));
                     fsem.* = 0;
                     self.queue.submit(self.pbuf.va, s.dwords());
-                    try waitFence(self.dev.io, fsem);
+                    try gpumem.waitSemaphore(self.dev.io, fsem, FENCE);
                     s.reset();
                 }
                 switch (cmd) {
@@ -1231,7 +1231,7 @@ pub const Context = struct {
         const semp: *volatile u32 = @ptrCast(@alignCast(self.sem.bytes.ptr));
         semp.* = 0;
         self.queue.submit(self.pbuf.va, s.dwords());
-        try waitFence(self.dev.io, semp);
+        try gpumem.waitSemaphore(self.dev.io, semp, FENCE);
 
         // MSAA resolve (post-fence): the GPU rendered the supersampled color target. Now that
         // the fence has landed (writes flushed), box-downsample each ssScale block into the
@@ -1363,28 +1363,6 @@ pub const Context = struct {
         if (dst.linear_copy) |lc| {
             self.dev.gpa.free(lc);
             dst.linear_copy = null;
-        }
-    }
-
-    /// Wait for the GPU to write FENCE to the completion semaphore. A tight busy-spin
-    /// covers the common case where the GPU is free (fence lands in microseconds),
-    /// then falls back to a short sleep: a pure busy-spin would pin a full CPU core
-    /// for the whole wait, starving the compositor and anything else sharing the GPU
-    /// (e.g. a co-resident compute/LLM workload). When the GPU is contended a single
-    /// submit can take many milliseconds, so burning a core that long is wasteful.
-    /// The old fixed iteration count could time out a slow-but-valid submit. The
-    /// timeout here is wall-clock (5 s).
-    fn waitFence(io: std.Io, semp: *volatile u32) hal.Error!void {
-        var spins: u32 = 0;
-        while (spins < 8192) : (spins += 1) {
-            if (semp.* == FENCE) return;
-        }
-        const start = std.Io.Clock.now(.awake, io);
-        while (true) {
-            if (semp.* == FENCE) return;
-            std.Io.sleep(io, .fromNanoseconds(50_000), .awake) catch {};
-            const elapsed = start.durationTo(std.Io.Clock.now(.awake, io));
-            if (elapsed.nanoseconds > 5 * std.time.ns_per_s) return error.DeviceLost;
         }
     }
 

@@ -155,3 +155,29 @@ test "readBytes of nothing touches nothing" {
     readBytes(&out, &buf, 0);
     try std.testing.expectEqualSlices(u8, &.{ 9, 9, 9, 9 }, &out);
 }
+
+/// Wait until the GPU writes `value` to the completion semaphore at `semp`. A short
+/// busy-spin covers a free GPU. A longer wait sleeps 50 us between reads, so a busy GPU
+/// does not hold a CPU core. The clock is read once per 256 sleeps, never per sleep.
+/// Fails with `DeviceLost` after about 5 s.
+pub fn waitSemaphore(io: std.Io, semp: *volatile u32, value: u32) error{DeviceLost}!void {
+    var spins: u32 = 0;
+    while (spins < 8192) : (spins += 1) {
+        if (semp.* == value) return;
+    }
+    const sleeps_per_check = 256;
+    var start: ?std.Io.Timestamp = null;
+    var sleeps: u32 = 0;
+    while (true) {
+        if (semp.* == value) return;
+        std.Io.sleep(io, .fromNanoseconds(50_000), .awake) catch {};
+        sleeps += 1;
+        if (sleeps % sleeps_per_check != 0) continue;
+        const now = std.Io.Clock.now(.awake, io);
+        const begin = start orelse {
+            start = now;
+            continue;
+        };
+        if (begin.durationTo(now).nanoseconds > 5 * std.time.ns_per_s) return error.DeviceLost;
+    }
+}
