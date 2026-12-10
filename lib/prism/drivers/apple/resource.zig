@@ -1,3 +1,4 @@
+const std = @import("std");
 const asahi = @import("asahi");
 const hal = @import("../../hal.zig");
 
@@ -14,4 +15,7 @@ pub const Resource = struct {
     width: u32 = 0,
     height: u32 = 0,
     format: hal.Format = .rgba8_unorm,
+    /// Cached dma-buf of `bo`, or of `export_bo` when the row pitch needs repacking.
+    dma_fd: ?std.posix.fd_t = null,
+    export_bo: ?asahi.Bo = null,
 };

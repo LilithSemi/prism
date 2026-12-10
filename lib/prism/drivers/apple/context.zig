@@ -240,12 +240,37 @@ pub const Context = struct {
         }
     }
 
+    /// Present `src` as a dma-buf. Returns false when the caller must use the CPU blit.
+    fn presentDmabuf(self: *Context, surf: *Surface, src: *Resource) hal.Error!bool {
+        const key = @intFromPtr(src);
+        const ready = surf.platform.acquireDmabuf(key) catch |e| switch (e) {
+            error.Unsupported => {
+                surf.dmabuf_off = true;
+                return false;
+            },
+            else => return e,
+        };
+        if (!ready) return false;
+        const desc = AppleDevice.exportResource(self.dev, @ptrCast(src)) catch |e| {
+            if (e != error.Unsupported) surf.dmabuf_off = true;
+            return false;
+        };
+        surf.platform.presentDmabuf(key, desc) catch |e| switch (e) {
+            error.Unsupported => {
+                surf.dmabuf_off = true;
+                return false;
+            },
+            else => return e,
+        };
+        return true;
+    }
+
     fn present(ptr: *anyopaque, surface: *hal.Surface, source: *hal.Resource) hal.Error!void {
         const self: *Context = @ptrCast(@alignCast(ptr));
-        _ = self;
         const surf: *Surface = @ptrCast(@alignCast(surface));
         const src: *Resource = @ptrCast(@alignCast(source));
         if (src.kind != .image) return error.InvalidArgument;
+        if (!surf.dmabuf_off and try self.presentDmabuf(surf, src)) return;
         asahi.cleanInvalidateToPoC(src.bo.cpu);
 
         // The GPU wrote the source framebuffer (the clear's fence already flushed

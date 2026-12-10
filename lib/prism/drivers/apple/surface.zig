@@ -5,4 +5,6 @@ const platform = @import("../../platform.zig");
 /// Mirrors the nvidia driver's surface shim.
 pub const Surface = struct {
     platform: *platform.Surface,
+    /// Set once the zero-copy dma-buf present failed, so later frames use the CPU blit.
+    dmabuf_off: bool = false,
 };

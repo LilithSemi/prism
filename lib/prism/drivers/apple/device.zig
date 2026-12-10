@@ -3,6 +3,7 @@ const asahi = @import("asahi");
 const hal = @import("../../hal.zig");
 const Resource = @import("resource.zig").Resource;
 const ShaderModule = @import("shader.zig").ShaderModule;
+const dmabuf = @import("dmabuf.zig");
 
 /// Map an asahi (asahi.zig) transport error onto the Prism-wide error set.
 pub fn aserr(e: anyerror) hal.Error {
@@ -144,7 +145,10 @@ pub const Device = struct {
         };
         if (size == 0) return error.InvalidArgument;
         // VM_BIND wants a 16-KiB-aligned range. Round the BO up to a page.
-        const alloc: u64 = std.mem.alignForward(u64, size, PAGE);
+        const alloc: u64 = std.mem.alignForward(u64, size, switch (desc) {
+            .buffer => PAGE,
+            .image => dmabuf.export_alignment,
+        });
         const va = self.reserveVa(alloc);
         errdefer self.next_va = va;
         const bo = self.dev.allocBo(self.vm_id, alloc, va) catch |e| return aserr(e);
@@ -166,6 +170,8 @@ pub const Device = struct {
         // leak the BO until the fd closes. The caller is responsible for not
         // destroying a resource the GPU is still using (the clear's fence has
         // already flushed by the time the HAL hands control back).
+        if (r.dma_fd) |fd| _ = std.os.linux.close(fd);
+        if (r.export_bo) |bo| self.dev.freeBo(self.vm_id, bo);
         self.dev.freeBo(self.vm_id, r.bo);
         // If this was the most-recently-bumped resource, roll the bump pointer back
         // so its VA is reclaimed (the common create-clear-present-destroy-resize
@@ -191,6 +197,44 @@ pub const Device = struct {
         // typically maps once). Nothing to do, mirroring the nvidia driver.
         _ = ptr;
         _ = resource;
+    }
+
+    /// Export an image as a linear dma-buf. Rows are written linear, so a
+    /// row pitch that already meets the importer alignment shares the render
+    /// BO. Other widths are repacked into a cached export BO on each call.
+    pub fn exportResource(ptr: *anyopaque, resource: *hal.Resource) hal.Error!hal.DmaBufDesc {
+        const self: *Device = @ptrCast(@alignCast(ptr));
+        const r: *Resource = @ptrCast(@alignCast(resource));
+        if (r.kind != .image) return error.Unsupported;
+        const format = try dmabuf.fourcc(r.format);
+        const bpp = r.format.bytesPerPixel();
+        const tight = r.width * bpp;
+        const pitch = dmabuf.alignedPitch(r.width, bpp);
+
+        asahi.cleanInvalidateToPoC(r.bo.cpu);
+        var source = r.bo;
+        if (pitch != tight) {
+            if (r.export_bo == null) {
+                const size = dmabuf.exportSize(pitch, r.height);
+                const va = self.reserveVa(size);
+                errdefer self.next_va = va;
+                r.export_bo = self.dev.allocBo(self.vm_id, size, va) catch |e| return aserr(e);
+            }
+            const export_bo = r.export_bo.?;
+            dmabuf.copyRows(export_bo.cpu, pitch, r.bo.cpu, tight, tight, r.height);
+            asahi.cleanToPoC(export_bo.cpu);
+            source = export_bo;
+        }
+        if (r.dma_fd == null) r.dma_fd = dmabuf.handleToFd(self.dev.fd, source.handle) catch return error.DeviceLost;
+        return .{
+            .fd = r.dma_fd.?,
+            .width = r.width,
+            .height = r.height,
+            .format = format,
+            .stride = pitch,
+            .offset = 0,
+            .modifier = 0,
+        };
     }
 
     fn createContext(ptr: *anyopaque) hal.Error!hal.Context {
@@ -305,6 +349,7 @@ pub const Device = struct {
         .destroyResource = &destroyResource,
         .mapResource = &mapResource,
         .unmapResource = &unmapResource,
+        .exportResource = &exportResource,
         .createShaderModule = &createShaderModule,
         .destroyShaderModule = &destroyShaderModule,
         .dispatchCompute = &dispatchCompute,
@@ -321,6 +366,7 @@ test {
     _ = @import("context.zig");
     _ = @import("render.zig");
     _ = @import("shader.zig");
+    _ = @import("dmabuf.zig");
     _ = @import("pipeline.zig");
     _ = @import("e2e_test.zig");
 }
@@ -330,13 +376,12 @@ test "apple Device vtable is complete (every method bound, no null)" {
     // Required methods are non-optional `*const fn` pointers, so the type itself
     // guarantees no method is null. Assert each required one points at a real address
     // and that the count matches the HAL contract so a missing binding would not compile.
-    // Five optional methods (`?*const fn`, default null) the apple driver does not provide
+    // Four optional methods (`?*const fn`, default null) the apple driver does not provide
     // are skipped by the loop:
     // readbackPresent (present fast-path, apple falls back to mapResource),
     // captureTransformFeedback (transform-feedback capture, software-only path),
     // finalizeDepthTexture (tiled render-depth to sampled ZF32 bridge, nvidia-only),
-    // flushMappedImage (re-swizzle a mapped scratch back to a tiled surface, nvidia-only),
-    // exportResource (dma-buf export for Wayland present, nvidia-only for now).
+    // flushMappedImage (re-swizzle a mapped scratch back to a tiled surface, nvidia-only).
     const info = @typeInfo(hal.Device.VTable).@"struct";
     try std.testing.expectEqual(@as(usize, 20), info.field_names.len);
     inline for (info.field_names, info.field_types) |name, F| {
