@@ -136,6 +136,8 @@ pub const GfxInfo = struct {
     /// entry ABI (GPRs x0.., before the f32 inputs and the buffer pointers), so the draw
     /// supplies the per-vertex / per-instance index. 0 for an attribute-fed VS or any FS.
     index_count: usize = 0,
+    /// Whether the leading index param at each position is gl_InstanceIndex (else gl_VertexIndex).
+    index_is_instance: [2]bool = .{ false, false },
     /// Number of scalar f32 input parameters (the shader's Input varying interface,
     /// scalarized). These are passed in v0..v{input_count-1}. Screen-space-derivative
     /// gradients do not count here (they come through the grad_buf pointer), so this stays
@@ -521,6 +523,7 @@ pub fn rewriteGraphics(func: *front.Function) !GfxInfo {
     // vulcan emits the f32 input scalars first, then one pointer param per uniform /
     // storage buffer. Count each class by its param type.
     var index_count: usize = 0;
+    var index_is_instance: [2]bool = .{ false, false };
     var input_count: usize = 0;
     var buffer_count: usize = 0;
     var has_sampler_fn = false;
@@ -547,7 +550,10 @@ pub fn rewriteGraphics(func: *front.Function) !GfxInfo {
             // draw supplies, a fragment builtin (gl_FragCoord / gl_FrontFacing) the
             // rasterizer fills, or an ordinary scalar f32 varying input.
             else => if (readBuiltinParam(func, pv)) |bi| switch (bi) {
-                .vertex_index, .instance_index => index_count += 1, // the draw supplies these (i32)
+                .vertex_index, .instance_index => {
+                    if (index_count < 2) index_is_instance[index_count] = bi == .instance_index;
+                    index_count += 1;
+                },
                 .frag_coord => { // a component of the fragment window position
                     if (input_count < input_slots.len) input_slots[input_count] = FRAG_COORD_INPUT_BASE + readBiComp(func, pv);
                     input_count += 1;
@@ -648,7 +654,7 @@ pub fn rewriteGraphics(func: *front.Function) !GfxInfo {
     // rasterizer can compute the per-draw mip LOD from the texcoord footprint.
     const tex_coord_slots = if (has_sampler_fn) traceTexCoordSlots(func, entry) else .{ null, null };
 
-    return .{ .stage = stage, .index_count = index_count, .input_count = input_count, .input_slots = input_slots, .grads = grads, .grad_count = grad_count, .buffer_count = buffer_count, .buffer_kinds = buffer_kinds, .buffer_bindings = buffer_bindings, .has_sampler_fn = has_sampler_fn, .writes_frag_depth = writes_frag_depth, .tex_coord_slots = tex_coord_slots };
+    return .{ .stage = stage, .index_count = index_count, .index_is_instance = index_is_instance, .input_count = input_count, .input_slots = input_slots, .grads = grads, .grad_count = grad_count, .buffer_count = buffer_count, .buffer_kinds = buffer_kinds, .buffer_bindings = buffer_bindings, .has_sampler_fn = has_sampler_fn, .writes_frag_depth = writes_frag_depth, .tex_coord_slots = tex_coord_slots };
 }
 
 /// Find the first `sampler_fn` call_indirect in the function and, if its (u, v) coordinate
@@ -2402,4 +2408,45 @@ test "a quad entry takes more than eight inputs too" {
     var out: [10]f32 = @splat(0);
     try runGraphicsQuadAt(@ptrCast(&Entry.f), inputs.len, 0, &inputs, &.{}, &out);
     for (out, 0..) |v, i| try std.testing.expectEqual(@as(f32, @floatFromInt(i + 30)), v);
+}
+
+fn IndexedSig(comptime ni: usize, comptime nf: usize, comptime nb: usize) type {
+    @setEvalBranchQuota(100_000);
+    const types = comptime blk: {
+        var t: [ni + nf + nb + 1]type = undefined;
+        for (t[0..ni]) |*e| e.* = i32;
+        for (t[ni..][0..nf]) |*e| e.* = f32;
+        for (t[ni + nf ..][0..nb]) |*e| e.* = P;
+        t[ni + nf + nb] = O;
+        break :blk t;
+    };
+    const attrs: [ni + nf + nb + 1]std.builtin.Type.Fn.ParamAttributes = @splat(.{});
+    return *const @Fn(&types, &attrs, void, .{ .@"callconv" = .c });
+}
+
+/// Invoke a JITed vertex shader that reads gl_VertexIndex and/or gl_InstanceIndex and also
+/// takes vertex attributes: `ni` leading i32 indices, `nf` f32 inputs, `nb` buffer pointers,
+/// then the output pointer.
+pub fn runGraphicsIndexed(compiled: *const native.JittedModule, ni: usize, nf: usize, nb: usize, indices: []const i32, inputs: []const f32, bufs: []const ?[*]const u8, out: O) !void {
+    if (ni == 0 or ni > 2 or nf > max_gfx_inputs or nb > GfxBuffers.max) return error.TooManyInputs;
+    const ptrs = gfxPtrs(P, bufs);
+    switch (ni) {
+        inline 1...2 => |NI| switch (nb) {
+            inline 0...GfxBuffers.max => |NB| switch (nf) {
+                inline 0...max_gfx_inputs => |NF| {
+                    const Sig = IndexedSig(NI, NF, NB);
+                    const f = compiled.entry(Sig, "main") orelse return error.NoEntry;
+                    var args: std.meta.ArgsTuple(@typeInfo(Sig).pointer.child) = undefined;
+                    inline for (0..NI) |i| args[i] = indices[i];
+                    inline for (0..NF) |i| args[NI + i] = inputs[i];
+                    inline for (0..NB) |i| args[NI + NF + i] = ptrs[i];
+                    args[NI + NF + NB] = out;
+                    @call(.auto, f, args);
+                },
+                else => return error.TooManyInputs,
+            },
+            else => return error.TooManyInputs,
+        },
+        else => return error.TooManyInputs,
+    }
 }

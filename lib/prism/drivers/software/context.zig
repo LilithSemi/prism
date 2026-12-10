@@ -234,8 +234,16 @@ fn gatherVsInputs(p: *const Pipeline, vb: ?*const Resource, ib: ?*const Resource
 fn runVsVertex(t: *Resource, p: *Pipeline, prog: *const @import("pipeline.zig").ShaderProgram, vs: VertexStream, pulling: bool, vertex_index: u32, instance_index: u32, vs_bufs: []const ?[*]const u8, vout: *[GfxOut.vertex_len]f32, viewport: ?hal.Viewport) ?[3]f32 {
     @memset(vout, 0);
     if (pulling) {
-        const indices = [_]i32{ @intCast(vertex_index), @intCast(instance_index) };
-        spirv_jit.runGraphicsPulling(&prog.vs, prog.vs_index_count, prog.vs_buffers, indices[0..prog.vs_index_count], vs_bufs[0..prog.vs_buffers], vout) catch return null;
+        var indices: [2]i32 = undefined;
+        for (0..prog.vs_index_count) |k| indices[k] = @intCast(if (prog.vs_index_is_instance[k]) instance_index else vertex_index);
+        if (prog.vs_inputs > 0) {
+            var inputs: [raster.MAX_VS_INPUTS]f32 = @splat(0);
+            _ = gatherVsInputs(p, vs.vb, vs.ib, vertex_index, instance_index, &inputs) orelse return null;
+            if (prog.vs_inputs > inputs.len) return null;
+            spirv_jit.runGraphicsIndexed(&prog.vs, prog.vs_index_count, prog.vs_inputs, prog.vs_buffers, indices[0..prog.vs_index_count], &inputs, vs_bufs[0..prog.vs_buffers], vout) catch return null;
+        } else {
+            spirv_jit.runGraphicsPulling(&prog.vs, prog.vs_index_count, prog.vs_buffers, indices[0..prog.vs_index_count], vs_bufs[0..prog.vs_buffers], vout) catch return null;
+        }
     } else {
         var inputs: [raster.MAX_VS_INPUTS]f32 = @splat(0);
         _ = gatherVsInputs(p, vs.vb, vs.ib, vertex_index, instance_index, &inputs) orelse return null;

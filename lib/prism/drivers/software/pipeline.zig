@@ -26,6 +26,7 @@ pub const ShaderProgram = struct {
     /// Nonzero = a vertex-pulling VS (zero vertex attributes, positions pulled from a UBO
     /// by the index). The draw supplies the per-vertex index instead of gathering inputs.
     vs_index_count: usize = 0,
+    vs_index_is_instance: [2]bool = .{ false, false },
     vs_inputs: usize, // scalar VS input count (vertex attributes, scalarized)
     fs_inputs: usize, // scalar FS input count (varyings, scalarized, not gradients)
     /// Each FS f32 input param's varying-buffer index (location*4 + component), in entry-ABI
@@ -173,6 +174,7 @@ pub const Pipeline = struct {
             .vs = vcompiled,
             .fs = fcompiled,
             .vs_index_count = vinfo.index_count,
+            .vs_index_is_instance = vinfo.index_is_instance,
             .vs_inputs = vinfo.input_count,
             .fs_inputs = finfo.input_count,
             .fs_input_slots = finfo.input_slots,
