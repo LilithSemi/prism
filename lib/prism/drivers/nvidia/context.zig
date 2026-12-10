@@ -124,6 +124,10 @@ fn mapMipFilter(m: hal.MipFilter) gfx.TexMipFilter {
     };
 }
 
+/// A UBO copy inside `CommandBuffer.snap_bytes`. The list can move when it grows, so the copy is
+/// found by offset.
+const Snapshot = struct { off: usize = 0, len: usize = 0 };
+
 /// A recorded command. The command buffer appends these. GPU work is built and
 /// submitted in Context.submit (mirroring the software driver).
 const Command = union(enum) {
@@ -132,7 +136,7 @@ const Command = union(enum) {
     clear: hal.Color,
     bind_pipeline: *hal.Pipeline,
     bind_vertex_buffer: *Resource,
-    bind_uniform_buffer: struct { binding: u32, buffer: *Resource, snapshot: []const u8 = &.{} },
+    bind_uniform_buffer: struct { binding: u32, buffer: *Resource, snapshot: Snapshot },
     bind_texture: TexBinding,
     set_depth_target: struct { depth: *Resource, clear_value: ?f32 },
     set_stencil_target: struct { stencil: *Resource, clear_value: ?u8 },
@@ -145,6 +149,8 @@ const Command = union(enum) {
 pub const CommandBuffer = struct {
     gpa: std.mem.Allocator,
     cmds: std.ArrayListUnmanaged(Command) = .empty,
+    /// Record-time copies of the bound UBOs, see `bindUniformBuffer`.
+    snap_bytes: std.ArrayListUnmanaged(u8) = .empty,
     // When non-null this buffer is the context's pooled command buffer: deinit resets it
     // (retaining its cmds capacity) instead of freeing, and clears the owner's busy flag, so
     // the per-draw beginCommands/submit/deinit cycle does no allocator work. The struct + list
@@ -188,15 +194,15 @@ pub const CommandBuffer = struct {
         // retroactively recolor this draw. A private copy makes each draw's uniforms
         // immutable once recorded. submit() places it in the UBO ring. An unmapped
         // buffer (never CPU-written) snapshots nothing and submit() falls back to the live GPU VA.
-        var snap: []const u8 = &.{};
+        // The copies live in one byte list that keeps its capacity across submits.
+        var snap: Snapshot = .{};
         if (res.mapping) |m| {
-            const n: usize = @intCast(res.size);
-            snap = self.gpa.dupe(u8, m.bytes[0..n]) catch return error.OutOfMemory;
+            const live = m.bytes[0..@intCast(res.size)];
+            const start = self.snap_bytes.items.len;
+            self.snap_bytes.appendSlice(self.gpa, live) catch return error.OutOfMemory;
+            snap = .{ .off = start, .len = live.len };
         }
-        self.cmds.append(self.gpa, .{ .bind_uniform_buffer = .{ .binding = binding, .buffer = res, .snapshot = snap } }) catch {
-            self.gpa.free(snap);
-            return error.OutOfMemory;
-        };
+        try self.cmds.append(self.gpa, .{ .bind_uniform_buffer = .{ .binding = binding, .buffer = res, .snapshot = snap } });
     }
     fn bindTexture(ptr: *anyopaque, b: hal.TextureBinding) hal.Error!void {
         const self: *CommandBuffer = @ptrCast(@alignCast(ptr));
@@ -256,30 +262,29 @@ pub const CommandBuffer = struct {
             .samples = samples,
         } }) catch return error.OutOfMemory;
     }
-    /// Free the per-draw UBO snapshots dup'd in bindUniformBuffer (called by reset + deinit).
-    fn freeSnapshots(self: *CommandBuffer) void {
-        for (self.cmds.items) |c| switch (c) {
-            .bind_uniform_buffer => |u| if (u.snapshot.len > 0) self.gpa.free(u.snapshot),
-            else => {},
-        };
+    fn snapBytes(self: *const CommandBuffer, snap: Snapshot) []const u8 {
+        return self.snap_bytes.items[snap.off..][0..snap.len];
+    }
+    /// Drop the recorded commands and UBO copies. The capacity stays.
+    fn clearRecording(self: *CommandBuffer) void {
+        self.cmds.clearRetainingCapacity();
+        self.snap_bytes.clearRetainingCapacity();
     }
     fn reset(ptr: *anyopaque) void {
         const self: *CommandBuffer = @ptrCast(@alignCast(ptr));
-        self.freeSnapshots();
-        self.cmds.clearRetainingCapacity();
+        self.clearRecording();
     }
     fn deinit(ptr: *anyopaque) void {
         const self: *CommandBuffer = @ptrCast(@alignCast(ptr));
         // Pooled buffer: reset for reuse (keep the allocation) and release it back to the context.
         if (self.owner) |ctx| {
-            self.freeSnapshots();
-            self.cmds.clearRetainingCapacity();
+            self.clearRecording();
             ctx.cb_busy = false;
             return;
         }
         const gpa = self.gpa;
-        self.freeSnapshots();
         self.cmds.deinit(gpa);
+        self.snap_bytes.deinit(gpa);
         gpa.destroy(self);
     }
 
@@ -531,8 +536,7 @@ pub const Context = struct {
         }
         const cb = self.cb_pool.?;
         // Reset here too (deinit already reset it). Belt-and-suspenders if a caller skipped deinit.
-        cb.freeSnapshots();
-        cb.cmds.clearRetainingCapacity();
+        cb.clearRecording();
         // Fresh command buffer: hand out TIC/TSC pool slots from 1 again (0 = null).
         self.tex_slots.reset();
         self.cb_busy = true;
@@ -1115,10 +1119,11 @@ pub const Context = struct {
                         // unmapped buffer (empty snapshot) falls back to the live GPU VA.
                         // The same bytes bound again keep the region already placed for them.
                         const prev = cur_ubo_snap[u.binding];
-                        if (prev.len != 0 and cur_ubo_bound[u.binding] and std.mem.eql(u8, prev, u.snapshot)) continue;
-                        if (self.snapshotUbo(u.snapshot)) |va| {
+                        const snap = buf.snapBytes(u.snapshot);
+                        if (prev.len != 0 and cur_ubo_bound[u.binding] and std.mem.eql(u8, prev, snap)) continue;
+                        if (self.snapshotUbo(snap)) |va| {
                             cur_ubo_va[u.binding] = va;
-                            cur_ubo_snap[u.binding] = u.snapshot;
+                            cur_ubo_snap[u.binding] = snap;
                         } else {
                             cur_ubo_va[u.binding] = u.buffer.gpu_va;
                             cur_ubo_snap[u.binding] = &.{};
@@ -1574,7 +1579,7 @@ pub const Context = struct {
         // Truly free the pooled command buffer (clear owner so its deinit frees rather than resets).
         if (self.cb_pool) |cb| {
             cb.owner = null;
-            cb.freeSnapshots();
+            cb.snap_bytes.deinit(dev.gpa);
             cb.cmds.deinit(dev.gpa);
             dev.gpa.destroy(cb);
         }
