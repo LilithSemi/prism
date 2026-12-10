@@ -3536,3 +3536,83 @@ test "resolveRgba8: sRGB alpha is a plain average" {
     const px = [2][4]u8{ .{ 50, 50, 50, 0 }, .{ 50, 50, 50, 100 } };
     try std.testing.expectEqual(@as(u8, 50), Context.resolveRgba8(&px, true)[3]);
 }
+
+test "dynamic uniform index: GLSL VS reads a 512 vec4 array by gl_InstanceIndex on NVIDIA and software" {
+    const gpa = std.testing.allocator;
+    const glsl = @import("../../glsl.zig");
+    const sw = @import("../software.zig");
+    const nv = NvDevice.create(gpa, std.testing.io) catch return error.SkipZigTest;
+    defer nv.deinit();
+    const sw_dev = try sw.driver.createDevice(gpa, std.testing.io);
+    defer sw_dev.deinit();
+
+    const vs_src =
+        \\uniform vec4 uInstance[512];
+        \\varying vec4 vColor;
+        \\void main() {
+        \\    int i = gl_InstanceIndex * 4;
+        \\    vec4 r0 = uInstance[i];
+        \\    vec4 r1 = uInstance[i + 1];
+        \\    vec2 c = gl_VertexIndex == 0 ? vec2(-0.2, -0.2) : (gl_VertexIndex == 1 ? vec2(0.2, -0.2) : vec2(0.0, 0.2));
+        \\    vColor = r1;
+        \\    gl_Position = vec4(c + r0.xy, 0.0, 1.0);
+        \\}
+    ;
+    const fs_src =
+        \\precision mediump float;
+        \\varying vec4 vColor;
+        \\void main() { gl_FragColor = vColor; }
+    ;
+    const vs_bytes = try glsl.compileForStage(gpa, vs_src, .vertex);
+    defer gpa.free(vs_bytes);
+    const fs_bytes = try glsl.compileForStage(gpa, fs_src, .fragment);
+    defer gpa.free(fs_bytes);
+
+    const W: u32 = 256;
+    const H: u32 = 256;
+    const Frame = [4]u32;
+    const run = struct {
+        fn go(dev: hal.Device, vs_code: []const u8, fs_code: []const u8) !Frame {
+            const vs = try dev.createShaderModule(.{ .stage = .vertex, .code = vs_code });
+            defer dev.destroyShaderModule(vs);
+            const fs = try dev.createShaderModule(.{ .stage = .fragment, .code = fs_code });
+            defer dev.destroyShaderModule(fs);
+            const pipe = try dev.createPipeline(.{ .vertex = vs, .fragment = fs, .vertex_layout = .{ .stride = 0, .attributes = &.{} }, .color_format = .bgra8_unorm });
+            defer dev.destroyPipeline(pipe);
+            const ubo = try dev.createResource(.{ .buffer = .{ .size = 8192, .usage = .{ .uniform = true } } });
+            defer dev.destroyResource(ubo);
+            const f = std.mem.bytesAsSlice(f32, try dev.mapResource(ubo));
+            @memset(f, 0);
+            const place = [4][2]f32{ .{ -0.5, -0.5 }, .{ 0.5, -0.5 }, .{ -0.5, 0.5 }, .{ 0.5, 0.5 } };
+            const color = [4][3]f32{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 }, .{ 1, 1, 0 } };
+            for (0..4) |k| {
+                f[k * 16 + 0] = place[k][0];
+                f[k * 16 + 1] = place[k][1];
+                f[k * 16 + 4] = color[k][0];
+                f[k * 16 + 5] = color[k][1];
+                f[k * 16 + 6] = color[k][2];
+                f[k * 16 + 7] = 1;
+            }
+            const rt = try dev.createResource(.{ .image = .{ .width = W, .height = H, .format = .bgra8_unorm, .usage = .{ .render_target = true } } });
+            defer dev.destroyResource(rt);
+            const ctx = try dev.createContext();
+            defer ctx.deinit();
+            const cb = try ctx.beginCommands();
+            defer cb.deinit();
+            try cb.setRenderTarget(rt);
+            try cb.clear(.{ .r = 0, .g = 0, .b = 0, .a = 1 });
+            try cb.bindPipeline(pipe);
+            try cb.bindUniformBuffer(0, ubo);
+            try cb.drawInstanced(3, 4, 0, 0);
+            ctx.submit(cb) catch return error.SkipZigTest;
+            const fb = std.mem.bytesAsSlice(u32, try dev.mapResource(rt));
+            return .{ fb[64 * W + 64], fb[64 * W + 192], fb[192 * W + 64], fb[192 * W + 192] };
+        }
+    }.go;
+    const nv_px = try run(nv, vs_bytes, fs_bytes);
+    const sw_px = try run(sw_dev, vs_bytes, fs_bytes);
+    // Every quadrant holds a different instance colour, so the four pixels are distinct,
+    // and the two drivers agree.
+    for (0..4) |a| for (a + 1..4) |b| try std.testing.expect(nv_px[a] != nv_px[b]);
+    try std.testing.expectEqual(sw_px, nv_px);
+}
