@@ -109,7 +109,7 @@
 
             zigDeps = pkgs.zig_0_17.fetchDeps {
               inherit (finalAttrs) src pname version;
-              hash = "sha256-NX6emGsKzBnnPCiwTAK9Gnn64pfylXPfKdn+Jo6kPLU=";
+              hash = "sha256-+5ASJN1stQtzDDFrzqMPMI8Hc/pMRLWXPWrqTab20dk=";
             };
 
             nativeBuildInputs =
