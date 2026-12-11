@@ -8,6 +8,8 @@ const hal = @import("../../hal.zig");
 pub const CacheState = struct {
     cpu_dirty: bool = true,
     gpu_dirty: bool = false,
+    /// Set when the sampling copy no longer matches the image.
+    copy_stale: bool = true,
 
     /// Returns true when the caller must clean the buffer before the GPU reads it.
     pub fn beforeGpu(self: *CacheState) bool {
@@ -24,13 +26,28 @@ pub const CacheState = struct {
     }
 
     pub fn afterGpuWrite(self: *CacheState) void {
+        self.copy_stale = true;
         self.gpu_dirty = true;
+    }
+
+    /// Returns true when the caller must rebuild the sampling copy.
+    pub fn takeStaleCopy(self: *CacheState) bool {
+        const needed = self.copy_stale;
+        self.copy_stale = false;
+        return needed;
     }
 
     /// The CPU got a mapping and can read or write at will.
     pub fn mapped(self: *CacheState) void {
+        self.copy_stale = true;
         self.cpu_dirty = true;
         self.gpu_dirty = false;
+    }
+
+    /// The CPU can have written through the mapping up to this point.
+    pub fn unmapped(self: *CacheState) void {
+        self.cpu_dirty = true;
+        self.copy_stale = true;
     }
 };
 
@@ -50,6 +67,8 @@ pub const Resource = struct {
     /// Cached dma-buf of `bo`, or of `export_bo` when the row pitch needs repacking.
     dma_fd: ?std.posix.fd_t = null,
     export_bo: ?asahi.Bo = null,
+    /// Tiled or row-padded copy that the sampler reads, for images it cannot read in place.
+    sample_bo: ?asahi.Bo = null,
     cache: CacheState = .{},
 };
 
@@ -66,4 +85,21 @@ test "cache state cleans once and invalidates only after a GPU write" {
     state.mapped();
     try std.testing.expect(!state.beforeCpuRead());
     try std.testing.expect(state.beforeGpu());
+}
+
+test "cache state asks for a new sampling copy only after the image changes" {
+    var state: CacheState = .{};
+    try std.testing.expect(state.takeStaleCopy());
+    try std.testing.expect(!state.takeStaleCopy());
+    _ = state.beforeGpu();
+    _ = state.beforeCpuRead();
+    try std.testing.expect(!state.takeStaleCopy());
+    state.mapped();
+    try std.testing.expect(state.takeStaleCopy());
+    state.unmapped();
+    try std.testing.expect(state.takeStaleCopy());
+    try std.testing.expect(state.beforeGpu());
+    state.afterGpuWrite();
+    try std.testing.expect(state.takeStaleCopy());
+    try std.testing.expect(!state.takeStaleCopy());
 }

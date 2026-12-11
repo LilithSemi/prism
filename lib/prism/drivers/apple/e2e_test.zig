@@ -724,24 +724,28 @@ test "apple GPU decodes an sRGB texture to linear on read" {
     defer dev.destroyResource(color);
     const cb = try ctx.beginCommands();
     defer cb.deinit();
-    // One level uses the linear layout, a full chain uses the tiled layout.
-    for ([_]u8{ 1, 3 }) |levels| {
-        const image = try dev.createResource(.{ .image = .{ .width = 4, .height = 4, .format = .rgba8_srgb, .mip_levels = levels, .usage = .{ .sampled = true } } });
+    // Width 4 is read in place, width 5 needs padded rows, and a mip chain is tiled.
+    for ([_]struct { size: u32, levels: u8 }{ .{ .size = 4, .levels = 1 }, .{ .size = 5, .levels = 1 }, .{ .size = 4, .levels = 3 } }) |case| {
+        const image = try dev.createResource(.{ .image = .{ .width = case.size, .height = case.size, .format = .rgba8_srgb, .mip_levels = case.levels, .usage = .{ .sampled = true } } });
         defer dev.destroyResource(image);
-        const texels = try dev.mapResource(image);
-        var i: usize = 0;
-        while (i < hal.mipChainBytes(4, 4, levels, 4)) : (i += 4) @memcpy(texels[i..][0..4], &[_]u8{ 188, 188, 188, 188 });
-        cb.reset();
-        try cb.setRenderTarget(color);
-        try cb.clear(.{ .r = 0, .g = 0, .b = 0, .a = 1 });
-        try cb.bindPipeline(pipe);
-        try cb.bindVertexBuffer(vb);
-        try cb.bindTexture(.{ .binding = 2, .image = image, .mip_filter = if (levels > 1) .linear else .none, .max_anisotropy = 8 });
-        try cb.draw(3, 0);
-        try ctx.submit(cb);
-        const pixel = (try dev.mapResource(color))[(32 * 64 + 32) * 4 ..][0..4];
-        // sRGB 188 is linear 0.503. Alpha has no transfer function.
-        for (pixel[0..3]) |c| try std.testing.expect(c >= 127 and c <= 130);
-        try std.testing.expectEqual(@as(u8, 188), pixel[3]);
+        // The second value checks that a rewritten image is not read from an old copy.
+        for ([_]u8{ 188, 255 }) |value| {
+            const texels = try dev.mapResource(image);
+            @memset(texels[0..hal.mipChainBytes(case.size, case.size, case.levels, 4)], value);
+            dev.unmapResource(image);
+            cb.reset();
+            try cb.setRenderTarget(color);
+            try cb.clear(.{ .r = 0, .g = 0, .b = 0, .a = 1 });
+            try cb.bindPipeline(pipe);
+            try cb.bindVertexBuffer(vb);
+            try cb.bindTexture(.{ .binding = 2, .image = image, .mip_filter = if (case.levels > 1) .linear else .none, .max_anisotropy = 8 });
+            try cb.draw(3, 0);
+            try ctx.submit(cb);
+            const pixel = (try dev.mapResource(color))[(32 * 64 + 32) * 4 ..][0..4];
+            // sRGB 188 is linear 0.503. Alpha has no transfer function.
+            const linear: u8 = if (value == 255) 255 else 128;
+            for (pixel[0..3]) |c| try std.testing.expect(@abs(@as(i16, c) - linear) <= 2);
+            try std.testing.expectEqual(value, pixel[3]);
+        }
     }
 }

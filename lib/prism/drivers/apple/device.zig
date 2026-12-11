@@ -109,6 +109,16 @@ pub const Device = struct {
         return va;
     }
 
+    /// The sampling copy of `r`, allocated on first use and freed with it.
+    pub fn sampleBo(self: *Device, r: *Resource, size: usize) hal.Error!asahi.Bo {
+        if (r.sample_bo) |bo| return bo;
+        const alloc = std.mem.alignForward(u64, size, PAGE);
+        const va = self.reserveVa(alloc);
+        errdefer self.next_va = va;
+        r.sample_bo = self.dev.allocBo(self.vm_id, alloc, va) catch |e| return aserr(e);
+        return r.sample_bo.?;
+    }
+
     fn validateResourceDesc(desc: hal.ResourceDesc) hal.Error!void {
         switch (desc) {
             .buffer => |b| {
@@ -178,6 +188,7 @@ pub const Device = struct {
         if (self.scratch.depth_owner == r) self.scratch.depth_owner = null;
         if (r.dma_fd) |fd| _ = std.os.linux.close(fd);
         if (r.export_bo) |bo| self.dev.freeBo(self.vm_id, bo);
+        if (r.sample_bo) |bo| self.dev.freeBo(self.vm_id, bo);
         self.dev.freeBo(self.vm_id, r.bo);
         // If this was the most-recently-bumped resource, roll the bump pointer back
         // so its VA is reclaimed (the common create-clear-present-destroy-resize
@@ -201,10 +212,10 @@ pub const Device = struct {
     }
 
     fn unmapResource(ptr: *anyopaque, resource: *hal.Resource) void {
-        // The CPU mapping is held until the device closes (cheap, and the consumer
-        // typically maps once). Nothing to do, mirroring the nvidia driver.
+        // The CPU mapping is held for the life of the resource.
         _ = ptr;
-        _ = resource;
+        const r: *Resource = @ptrCast(@alignCast(resource));
+        r.cache.unmapped();
     }
 
     /// Export an image as a linear dma-buf. Rows are written linear, so a
@@ -317,6 +328,7 @@ pub const Device = struct {
         for (d.buffers) |res| {
             const r: *Resource = @ptrCast(@alignCast(res));
             asahi.cleanInvalidateToPoC(r.bo.cpu);
+            r.cache.afterGpuWrite();
         }
     }
 

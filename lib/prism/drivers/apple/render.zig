@@ -235,6 +235,25 @@ fn samplerDescriptor(out: []u8, binding: hal.TextureBinding) void {
         (wrap(binding.address_u) << 29) | (wrap(binding.address_v) << 32));
 }
 
+/// Return the address of the tiled or row-padded copy of `image`. The copy is
+/// built again only after the image changes.
+fn sampleCopy(dev: *Device, image: *Resource, stride: u32) hal.Error!u64 {
+    const texture = @import("texture.zig");
+    const levels = image.desc.image.mip_levels;
+    const layout = texture.layout(image.width, image.height, levels);
+    const copy = try dev.sampleBo(image, if (levels > 1) layout.size else @as(usize, stride) * image.height);
+    if (!image.cache.takeStaleCopy()) return copy.gpu_va;
+    if (image.cache.beforeCpuRead()) asahi.cleanInvalidateToPoC(image.bo.cpu);
+    if (levels > 1) {
+        texture.upload(copy.cpu, image.bo.cpu, layout);
+    } else {
+        const row = @as(usize, image.width) * 4;
+        for (0..image.height) |y| @memcpy(copy.cpu[y * stride ..][0..row], image.bo.cpu[y * row ..][0..row]);
+    }
+    asahi.cleanToPoC(copy.cpu);
+    return copy.gpu_va;
+}
+
 pub fn validate(target: *Resource, draws: []const Draw) hal.Error!void {
     if (target.kind != .image) return error.InvalidArgument;
     if (target.format == .rgba8_srgb) return error.Unsupported;
@@ -324,11 +343,6 @@ fn runPass(dev: *Device, target: *Resource, clear: ?hal.Color, draws: []const Dr
     const sampler = bos[16];
     const dummy_uniform = bos[17];
     const texture_descriptors = bos[18];
-    var uploads: std.ArrayList(*hal.Resource) = .empty;
-    defer {
-        for (uploads.items) |res| dev.halDevice().destroyResource(res);
-        uploads.deinit(dev.gpa);
-    }
     const depth_width = std.mem.alignForward(u32, target.width, 64);
     const depth_height = std.mem.alignForward(u32, target.height, 64);
     const depth_bo = if (depth != null) try dev.scratch.acquireDepth(dev, @as(usize, depth_width) * depth_height * 4) else null;
@@ -383,8 +397,6 @@ fn runPass(dev: *Device, target: *Resource, clear: ?hal.Color, draws: []const Dr
 
     var vs_offset: usize = 0;
     var fs_offset: usize = 0;
-    var staged: [16]struct { image: *Resource, va: u64 } = undefined;
-    var staged_count: usize = 0;
     // A clear/zero-vertex pass still requires a valid barrier + terminate stream.
     put(vdm.cpu, 0, (1 << 29) | (1 << 3));
     var stream_len: usize = 4;
@@ -412,33 +424,9 @@ fn runPass(dev: *Device, target: *Resource, clear: ?hal.Color, draws: []const Dr
         for (draw.textures, 0..) |binding, unit| if (binding) |b| {
             const image: *Resource = @ptrCast(@alignCast(b.image));
             const image_stride = std.mem.alignForward(u32, image.width * 4, 16);
-            var image_va = image.bo.gpu_va;
             if (image.cache.beforeGpu()) asahi.cleanToPoC(image.bo.cpu);
-            const tiled = image.desc.image.mip_levels > 1;
-            const mip_layout = @import("texture.zig").layout(image.width, image.height, image.desc.image.mip_levels);
-            const staged_va: ?u64 = for (staged[0..staged_count]) |entry| {
-                if (entry.image == image) break entry.va;
-            } else null;
-            if (staged_va) |va| {
-                image_va = va;
-            } else if (tiled or image_stride != image.width * 4) {
-                const upload = try dev.halDevice().createResource(.{ .buffer = .{ .size = if (tiled) mip_layout.size else @as(usize, image_stride) * image.height } });
-                uploads.append(dev.gpa, upload) catch {
-                    dev.halDevice().destroyResource(upload);
-                    return error.OutOfMemory;
-                };
-                const res: *Resource = @ptrCast(@alignCast(upload));
-                if (image.cache.beforeCpuRead()) asahi.cleanInvalidateToPoC(image.bo.cpu);
-                if (tiled) {
-                    @import("texture.zig").upload(res.bo.cpu, image.bo.cpu, mip_layout);
-                } else for (0..image.height) |y| @memcpy(res.bo.cpu[y * image_stride ..][0 .. image.width * 4], image.bo.cpu[y * image.width * 4 ..][0 .. image.width * 4]);
-                asahi.cleanToPoC(res.bo.cpu);
-                image_va = res.bo.gpu_va;
-                if (staged_count < staged.len) {
-                    staged[staged_count] = .{ .image = image, .va = image_va };
-                    staged_count += 1;
-                }
-            }
+            const in_place = image.desc.image.mip_levels == 1 and image_stride == image.width * 4;
+            const image_va = if (in_place) image.bo.gpu_va else try sampleCopy(dev, image, image_stride);
             textureDescriptor(texture_descriptors.cpu[i * 256 + unit * 24 ..], b, image, image_va, image_stride);
             samplerDescriptor(sampler.cpu[i * 128 + (unit + 1) * 8 ..], b);
         };
