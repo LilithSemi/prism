@@ -97,7 +97,7 @@ pub const CommandBuffer = struct {
     };
 };
 
-/// Records are validated before GPU work, then replayed as synchronous native
+/// Records are validated before GPU work, then replayed as native
 /// render passes. Draws without a clear preserve the target's existing pixels.
 pub const Context = struct {
     dev: *AppleDevice,
@@ -276,6 +276,7 @@ pub const Context = struct {
         const src: *Resource = @ptrCast(@alignCast(source));
         if (src.kind != .image) return error.InvalidArgument;
         if (!surf.dmabuf_off and try self.presentDmabuf(surf, src)) return;
+        try self.dev.waitResource(src);
         if (src.cache.beforeCpuRead()) asahi.cleanInvalidateToPoC(src.bo.cpu);
 
         // The GPU wrote the source framebuffer (the clear's fence already flushed

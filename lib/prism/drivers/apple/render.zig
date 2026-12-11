@@ -9,6 +9,7 @@ const Resource = @import("resource.zig").Resource;
 const Pipeline = @import("pipeline.zig").Pipeline;
 const PAGE = asahi.PAGE;
 const Program = @import("graphics.zig").Program;
+const sync = @import("sync.zig");
 
 pub const Draw = struct {
     pipeline: *Pipeline,
@@ -44,15 +45,24 @@ fn scratchSize(index: usize, draw_count: usize, vertex_bytes: usize, fragment_by
     return @max(PAGE, std.mem.alignForward(usize, bytes, PAGE));
 }
 
-/// GPU address of scratch buffer `index`. Per-draw buffers each get a slot
-/// that holds the largest pass.
-fn scratchVa(index: usize) u64 {
-    if (index == 0) return asahi.USC_EXEC_BASE + 0x0100_0000;
-    if (index == 1) return asahi.USC_EXEC_BASE + 0x0200_0000;
+/// Address space of one scratch set. The depth buffer starts after the last set.
+const set_stride: u64 = 0x0400_0000;
+const depth_offset: u64 = 0x1000_0000;
+
+comptime {
+    std.debug.assert((sync.ring_len - 1) * set_stride + 0x0300_0000 + per_draw_slots.len * slot_stride <= depth_offset);
+}
+
+/// GPU address of scratch buffer `index` in `set`. Per-draw buffers each get a
+/// slot that holds the largest pass.
+fn scratchVa(set: usize, index: usize) u64 {
+    const base = asahi.USC_EXEC_BASE + set * set_stride;
+    if (index == 0) return base + 0x0100_0000;
+    if (index == 1) return base + 0x0200_0000;
     for (per_draw_slots, 0..) |slot, n| {
-        if (slot == index) return asahi.USC_EXEC_BASE + 0x0300_0000 + n * slot_stride;
+        if (slot == index) return base + 0x0300_0000 + n * slot_stride;
     }
-    return asahi.USC_EXEC_BASE + (index + 1) * PAGE;
+    return base + (index + 1) * PAGE;
 }
 
 /// Write the 64-bit address that two long immediate moves at `offset` load.
@@ -119,38 +129,42 @@ fn depthFromTiled(linear: []u8, tiled: []const u8, width: usize, height: usize, 
     }
 }
 
-/// Render infrastructure buffers kept between passes. Every pass waits for the
-/// GPU before it returns, so the next pass can write into the same buffers.
+/// Render infrastructure buffers kept between passes. Each pass that can run at the
+/// same time uses its own set, so a pass can fill its buffers while earlier passes run.
 pub const Scratch = struct {
-    bos: [19]?asahi.Bo = @splat(null),
+    sets: [sync.ring_len][19]?asahi.Bo = @splat(@splat(null)),
     depth: ?asahi.Bo = null,
+    /// Newest pass that used `depth`.
+    depth_seq: u64 = 0,
     /// Image whose newest depth is in `depth` while its own linear copy is stale.
     depth_owner: ?*Resource = null,
 
     pub fn release(self: *Scratch, dev: *Device) void {
-        for (&self.bos) |*slot| if (slot.*) |bo| {
+        dev.drain() catch {};
+        for (&self.sets) |*set| for (set) |*slot| if (slot.*) |bo| {
             dev.dev.freeBo(dev.vm_id, bo);
             slot.* = null;
         };
-        self.flushDepth(null);
+        self.flushDepth(dev, null) catch {};
         if (self.depth) |bo| dev.dev.freeBo(dev.vm_id, bo);
         self.depth = null;
     }
 
     /// Write the tiled depth back to the linear copy of its owner. With `only` set,
     /// this runs when that image owns the depth.
-    pub fn flushDepth(self: *Scratch, only: ?*Resource) void {
+    pub fn flushDepth(self: *Scratch, dev: *Device, only: ?*Resource) hal.Error!void {
         const owner = self.depth_owner orelse return;
         if (only != null and only.? != owner) return;
         const bo = self.depth orelse return;
+        try dev.waitSeq(self.depth_seq);
         asahi.cleanInvalidateToPoC(bo.cpu);
         depthFromTiled(owner.bo.cpu, bo.cpu, owner.width, owner.height, std.mem.alignForward(u32, owner.width, 64));
         asahi.cleanToPoC(owner.bo.cpu);
         self.depth_owner = null;
     }
 
-    fn acquire(self: *Scratch, dev: *Device, index: usize, size: usize, va: u64) hal.Error!asahi.Bo {
-        if (self.bos[index]) |bo| {
+    fn acquire(self: *Scratch, dev: *Device, set: usize, index: usize, size: usize, va: u64) hal.Error!asahi.Bo {
+        if (self.sets[set][index]) |bo| {
             if (bo.size >= size) {
                 var view = bo;
                 view.cpu = bo.cpu[0..size];
@@ -158,10 +172,10 @@ pub const Scratch = struct {
                 return view;
             }
             dev.dev.freeBo(dev.vm_id, bo);
-            self.bos[index] = null;
+            self.sets[set][index] = null;
         }
         const bo = dev.dev.allocBo(dev.vm_id, size, va) catch |e| return aserr(e);
-        self.bos[index] = bo;
+        self.sets[set][index] = bo;
         @memset(bo.cpu, 0);
         return bo;
     }
@@ -169,11 +183,12 @@ pub const Scratch = struct {
     fn acquireDepth(self: *Scratch, dev: *Device, size: usize) hal.Error!asahi.Bo {
         if (self.depth) |bo| {
             if (bo.size == size) return bo;
-            self.flushDepth(null);
+            try self.flushDepth(dev, null);
+            try dev.waitSeq(self.depth_seq);
             dev.dev.freeBo(dev.vm_id, bo);
             self.depth = null;
         }
-        const bo = dev.dev.allocBo(dev.vm_id, size, asahi.USC_EXEC_BASE + 0x1000_0000) catch |e| return aserr(e);
+        const bo = dev.dev.allocBo(dev.vm_id, size, asahi.USC_EXEC_BASE + depth_offset) catch |e| return aserr(e);
         self.depth = bo;
         return bo;
     }
@@ -243,6 +258,7 @@ fn sampleCopy(dev: *Device, image: *Resource, stride: u32) hal.Error!u64 {
     const layout = texture.layout(image.width, image.height, levels);
     const copy = try dev.sampleBo(image, if (levels > 1) layout.size else @as(usize, stride) * image.height);
     if (!image.cache.takeStaleCopy()) return copy.gpu_va;
+    try dev.waitResource(image);
     if (image.cache.beforeCpuRead()) asahi.cleanInvalidateToPoC(image.bo.cpu);
     if (levels > 1) {
         texture.upload(copy.cpu, image.bo.cpu, layout);
@@ -309,9 +325,27 @@ pub fn run(dev: *Device, target: *Resource, clear: ?hal.Color, draws: []const Dr
     try runPass(dev, target, clear, draws, depth);
 }
 
+/// Record pass `seq` on every resource the GPU reads or writes in it.
+fn markUsed(seq: u64, target: *Resource, output: *Resource, draws: []const Draw) void {
+    target.gpu_seq = seq;
+    output.gpu_seq = seq;
+    for (draws) |draw| {
+        if (draw.vertex) |vertex| vertex.gpu_seq = seq;
+        for (draw.uniforms) |uniform| if (uniform) |res| {
+            res.gpu_seq = seq;
+        };
+        for (draw.textures) |texture| if (texture) |binding| {
+            const image: *Resource = @ptrCast(@alignCast(binding.image));
+            image.gpu_seq = seq;
+        };
+    }
+}
+
 fn runPass(dev: *Device, target: *Resource, clear: ?hal.Color, draws: []const Draw, depth: ?Depth) hal.Error!void {
-    // Fixed render infrastructure lives below HAL resource VAs. Each pass is
-    // synchronous, so a completed pass can safely reuse these VA slots.
+    // Fixed render infrastructure lives below HAL resource VAs. A pass takes the
+    // set that no running pass uses, so it can reuse these VA slots.
+    const pass = try dev.beginPass();
+    const set = pass.seq % sync.ring_len;
     var bos: [19]asahi.Bo = undefined;
     var vertex_bytes: usize = 0;
     var fragment_bytes: usize = 0;
@@ -322,7 +356,7 @@ fn runPass(dev: *Device, target: *Resource, clear: ?hal.Color, draws: []const Dr
     errdefer dev.scratch.release(dev);
     for (&bos, 0..) |*bo, i| {
         const size = scratchSize(i, draws.len, vertex_bytes, fragment_bytes);
-        bo.* = try dev.scratch.acquire(dev, i, size, scratchVa(i));
+        bo.* = try dev.scratch.acquire(dev, set, i, size, scratchVa(set, i));
     }
     const vs_code = bos[0];
     const fs_code = bos[1];
@@ -349,8 +383,9 @@ fn runPass(dev: *Device, target: *Resource, clear: ?hal.Color, draws: []const Dr
     if (depth) |d| {
         const bo = depth_bo.?;
         if (dev.scratch.depth_owner != d.resource) {
-            dev.scratch.flushDepth(null);
+            try dev.scratch.flushDepth(dev, null);
             if (d.clear == null) {
+                try dev.waitSeq(dev.scratch.depth_seq);
                 depthToTiled(bo.cpu, d.resource.bo.cpu, target.width, target.height, depth_width);
                 asahi.cleanToPoC(bo.cpu);
             }
@@ -373,6 +408,7 @@ fn runPass(dev: *Device, target: *Resource, clear: ?hal.Color, draws: []const Dr
     } else {
         if (temporary != null) {
             const row = @as(usize, target.width) * 4;
+            try dev.waitResource(target);
             if (target.cache.beforeCpuRead()) asahi.cleanInvalidateToPoC(target.bo.cpu);
             for (0..target.height) |y| @memcpy(output.bo.cpu[y * stride ..][0..row], target.bo.cpu[y * row ..][0..row]);
         }
@@ -501,17 +537,20 @@ fn runPass(dev: *Device, target: *Resource, clear: ?hal.Color, draws: []const Dr
         body.isp_bgobjdepth = @bitCast(d.clear orelse @as(f32, 1));
     }
     for (bos) |bo| asahi.cleanToPoC(bo.cpu);
-    const sync = dev.dev.syncobjCreate(false) catch |e| return aserr(e);
-    defer dev.dev.syncobjDestroy(sync);
-    const signals = [_]asahi.uapi.drm_asahi_sync{asahi.Device.binarySync(sync)};
-    dev.dev.submit(dev.queue_id, command[0..cmd_len], &.{}, &signals) catch |e| return aserr(e);
-    dev.dev.syncobjWait(&.{sync}, 1_000_000_000) catch |e| return aserr(e);
+    // The pass starts after the one before it. The CPU does not wait here.
+    const signals = [_]asahi.uapi.drm_asahi_sync{asahi.Device.binarySync(pass.out)};
+    const earlier = [_]asahi.uapi.drm_asahi_sync{asahi.Device.binarySync(pass.after orelse 0)};
+    dev.dev.submit(dev.queue_id, command[0..cmd_len], earlier[0..@intFromBool(pass.after != null)], &signals) catch |e| return aserr(e);
+    dev.timeline.commit(pass);
+    markUsed(pass.seq, target, output, draws);
     output.cache.afterGpuWrite();
     if (depth) |d| {
         dev.scratch.depth_owner = d.resource;
-        if (!lazy_depth_readback) dev.scratch.flushDepth(null);
+        dev.scratch.depth_seq = pass.seq;
+        if (!lazy_depth_readback) try dev.scratch.flushDepth(dev, null);
     }
     if (temporary != null) {
+        try dev.waitSeq(pass.seq);
         const row = @as(usize, target.width) * 4;
         if (output.cache.beforeCpuRead()) asahi.cleanInvalidateToPoC(output.bo.cpu);
         for (0..target.height) |y| @memcpy(target.bo.cpu[y * row ..][0..row], output.bo.cpu[y * stride ..][0..row]);
@@ -549,7 +588,16 @@ test "scratch sizes grow with the draw count and fit their address slots" {
     try std.testing.expectEqual(@as(usize, PAGE), scratchSize(5, 256, 0, 0));
     for (0..19) |i| {
         try std.testing.expect(scratchSize(i, max_draws, 0, 0) <= slot_stride);
-        for (0..i) |j| try std.testing.expect(scratchVa(i) != scratchVa(j));
+        for (0..i) |j| try std.testing.expect(scratchVa(0, i) != scratchVa(0, j));
+    }
+}
+
+test "scratch sets use separate addresses below the depth buffer" {
+    for (0..sync.ring_len) |set| {
+        for (0..19) |i| {
+            try std.testing.expect(scratchVa(set, i) + scratchSize(i, max_draws, 0, 0) <= asahi.USC_EXEC_BASE + depth_offset);
+            for (0..set) |other| for (0..19) |j| try std.testing.expect(scratchVa(set, i) != scratchVa(other, j));
+        }
     }
 }
 

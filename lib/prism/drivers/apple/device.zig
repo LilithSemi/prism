@@ -4,6 +4,7 @@ const hal = @import("../../hal.zig");
 const Resource = @import("resource.zig").Resource;
 const ShaderModule = @import("shader.zig").ShaderModule;
 const dmabuf = @import("dmabuf.zig");
+const sync = @import("sync.zig");
 
 /// Map an asahi (asahi.zig) transport error onto the Prism-wide error set.
 pub fn aserr(e: anyerror) hal.Error {
@@ -46,6 +47,10 @@ pub const Device = struct {
     next_va: u64 = RESOURCE_VA_BASE,
     /// Render pass buffers kept between passes. The asahi clear and compute helpers use the same fixed VAs, so release them first.
     scratch: @import("render.zig").Scratch = .{},
+    /// Order of the render passes that were sent to the GPU.
+    timeline: sync.Timeline = .{},
+    /// Destroyed resources that a running pass can still use.
+    pending_free: std.ArrayList(*Resource) = .empty,
 
     pub fn halDevice(self: *Device) hal.Device {
         return .{ .ptr = self, .vtable = &vtable };
@@ -58,6 +63,8 @@ pub const Device = struct {
         self.io = io;
         self.next_va = RESOURCE_VA_BASE;
         self.scratch = .{};
+        self.timeline = .{};
+        self.pending_free = .empty;
 
         self.dev = asahi.Device.open(io) catch |e| return aserr(e);
         errdefer self.dev.deinit();
@@ -71,8 +78,55 @@ pub const Device = struct {
             asahi.uapi.PRIORITY_MEDIUM,
             asahi.USC_EXEC_BASE,
         ) catch |e| return aserr(e);
+        errdefer self.dev.queueDestroy(self.queue_id);
+        var created: usize = 0;
+        errdefer for (self.timeline.handles[0..created]) |handle| self.dev.syncobjDestroy(handle);
+        while (created < sync.ring_len) : (created += 1) {
+            self.timeline.handles[created] = self.dev.syncobjCreate(false) catch |e| return aserr(e);
+        }
 
         return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    /// Wait for the pass that signals `handle`.
+    pub fn waitSyncobj(self: *Device, handle: u32) hal.Error!void {
+        self.dev.syncobjWait(&.{handle}, 1_000_000_000) catch |e| return aserr(e);
+    }
+
+    /// Wait until pass `seq` is complete. The CPU calls this before it touches memory that pass uses.
+    pub fn waitSeq(self: *Device, seq: u64) hal.Error!void {
+        try self.timeline.waitFor(self, seq);
+        self.reap();
+    }
+
+    pub fn waitResource(self: *Device, r: *const Resource) hal.Error!void {
+        try self.waitSeq(r.gpu_seq);
+    }
+
+    /// Wait until every pass is complete.
+    pub fn drain(self: *Device) hal.Error!void {
+        try self.timeline.drain(self);
+        self.reap();
+    }
+
+    pub fn beginPass(self: *Device) hal.Error!sync.Timeline.Pass {
+        const pass = try self.timeline.begin(self);
+        self.reap();
+        return pass;
+    }
+
+    /// Free the destroyed resources that no running pass uses any more.
+    fn reap(self: *Device) void {
+        var i: usize = 0;
+        while (i < self.pending_free.items.len) {
+            const r = self.pending_free.items[i];
+            if (r.gpu_seq > self.timeline.done) {
+                i += 1;
+                continue;
+            }
+            _ = self.pending_free.swapRemove(i);
+            self.freeResource(r);
+        }
     }
 
     /// Formats the AGX render/texture path supports. RGBA8 / BGRA8 unorm are
@@ -180,12 +234,22 @@ pub const Device = struct {
     fn destroyResource(ptr: *anyopaque, resource: *hal.Resource) void {
         const self: *Device = @ptrCast(@alignCast(ptr));
         const r: *Resource = @ptrCast(@alignCast(resource));
-        // Release the GEM BO + its VM binding (VM_BIND/UNBIND the VA range, munmap
-        // the CPU mapping, GEM_CLOSE the handle) so a create/destroy cycle does not
-        // leak the BO until the fd closes. The caller is responsible for not
-        // destroying a resource the GPU is still using (the clear's fence has
-        // already flushed by the time the HAL hands control back).
         if (self.scratch.depth_owner == r) self.scratch.depth_owner = null;
+        // A pass that is still running can use the resource, so free it after that pass.
+        if (r.gpu_seq > self.timeline.done) {
+            self.pending_free.append(self.gpa, r) catch {
+                self.waitSeq(r.gpu_seq) catch {};
+                self.freeResource(r);
+            };
+            return;
+        }
+        self.freeResource(r);
+    }
+
+    /// Release the GEM BO + its VM binding (VM_BIND/UNBIND the VA range, munmap
+    /// the CPU mapping, GEM_CLOSE the handle) so a create/destroy cycle does not
+    /// leak the BO until the fd closes.
+    fn freeResource(self: *Device, r: *Resource) void {
         if (r.dma_fd) |fd| _ = std.os.linux.close(fd);
         if (r.export_bo) |bo| self.dev.freeBo(self.vm_id, bo);
         if (r.sample_bo) |bo| self.dev.freeBo(self.vm_id, bo);
@@ -202,7 +266,8 @@ pub const Device = struct {
     fn mapResource(ptr: *anyopaque, resource: *hal.Resource) hal.Error![]u8 {
         const self: *Device = @ptrCast(@alignCast(ptr));
         const r: *Resource = @ptrCast(@alignCast(resource));
-        self.scratch.flushDepth(r);
+        try self.waitResource(r);
+        try self.scratch.flushDepth(self, r);
         asahi.cleanInvalidateToPoC(r.bo.cpu);
         r.cache.mapped();
         // allocBo already CPU-mapped the BO (held for the resource's life, like
@@ -225,6 +290,7 @@ pub const Device = struct {
         const self: *Device = @ptrCast(@alignCast(ptr));
         const r: *Resource = @ptrCast(@alignCast(resource));
         if (r.kind != .image) return error.Unsupported;
+        try self.waitResource(r);
         const format = try dmabuf.fourcc(r.format);
         const bpp = r.format.bytesPerPixel();
         const tight = r.width * bpp;
@@ -357,10 +423,18 @@ pub const Device = struct {
         const self: *Device = @ptrCast(@alignCast(ptr));
         const gpa = self.gpa;
         self.scratch.release(self);
+        for (self.pending_free.items) |r| self.freeResource(r);
+        self.pending_free.deinit(gpa);
+        for (self.timeline.handles) |handle| self.dev.syncobjDestroy(handle);
         self.dev.queueDestroy(self.queue_id);
         self.dev.vmDestroy(self.vm_id);
         self.dev.deinit();
         gpa.destroy(self);
+    }
+
+    fn waitIdle(ptr: *anyopaque) hal.Error!void {
+        const self: *Device = @ptrCast(@alignCast(ptr));
+        try self.drain();
     }
 
     const vtable = hal.Device.VTable{
@@ -371,6 +445,7 @@ pub const Device = struct {
         .mapResource = &mapResource,
         .unmapResource = &unmapResource,
         .exportResource = &exportResource,
+        .waitIdle = &waitIdle,
         .createShaderModule = &createShaderModule,
         .destroyShaderModule = &destroyShaderModule,
         .dispatchCompute = &dispatchCompute,
@@ -388,6 +463,7 @@ test {
     _ = @import("render.zig");
     _ = @import("shader.zig");
     _ = @import("dmabuf.zig");
+    _ = @import("sync.zig");
     _ = @import("pipeline.zig");
     _ = @import("e2e_test.zig");
 }
@@ -404,7 +480,7 @@ test "apple Device vtable is complete (every method bound, no null)" {
     // finalizeDepthTexture (tiled render-depth to sampled ZF32 bridge, nvidia-only),
     // flushMappedImage (re-swizzle a mapped scratch back to a tiled surface, nvidia-only).
     const info = @typeInfo(hal.Device.VTable).@"struct";
-    try std.testing.expectEqual(@as(usize, 20), info.field_names.len);
+    try std.testing.expectEqual(@as(usize, 21), info.field_names.len);
     inline for (info.field_names, info.field_types) |name, F| {
         const is_optional = switch (@typeInfo(F)) {
             .optional => true,

@@ -70,6 +70,8 @@ pub const Resource = struct {
     /// Tiled or row-padded copy that the sampler reads, for images it cannot read in place.
     sample_bo: ?asahi.Bo = null,
     cache: CacheState = .{},
+    /// Newest render pass that reads or writes this resource.
+    gpu_seq: u64 = 0,
 };
 
 test "cache state cleans once and invalidates only after a GPU write" {

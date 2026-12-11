@@ -3388,7 +3388,8 @@ pub fn queueSubmit(
             }
         }
     }
-    // Synchronous: the dispatch is complete, so signal the fence.
+    // A driver can run a submit in the background. Vulkan needs the work done before the fence signals.
+    dev.hal().waitIdle() catch return .VK_ERROR_DEVICE_LOST;
     if (fence != vk.VK_NULL_HANDLE) Fence.fromHandle(fence).signaled = true;
     return .VK_SUCCESS;
 }

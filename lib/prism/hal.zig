@@ -849,6 +849,9 @@ pub const Device = struct {
         /// falls back to the mapResource/readbackPresent + wl_shm path. The returned
         /// fd + its backing are owned by the Resource until destroyResource.
         exportResource: ?*const fn (ptr: *anyopaque, resource: *Resource) Error!DmaBufDesc = null,
+        /// Optional: wait until every submitted command is complete. A driver whose submit runs to
+        /// completion before it returns has nothing to wait for and leaves this null.
+        waitIdle: ?*const fn (ptr: *anyopaque) Error!void = null,
         createShaderModule: *const fn (ptr: *anyopaque, desc: ShaderModuleDesc) Error!*ShaderModule,
         destroyShaderModule: *const fn (ptr: *anyopaque, module: *ShaderModule) void,
         dispatchCompute: *const fn (ptr: *anyopaque, d: ComputeDispatch) Error!void,
@@ -873,6 +876,9 @@ pub const Device = struct {
     }
     pub fn mapResource(self: Device, resource: *Resource) Error![]u8 {
         return self.vtable.mapResource(self.ptr, resource);
+    }
+    pub fn waitIdle(self: Device) Error!void {
+        if (self.vtable.waitIdle) |f| try f(self.ptr);
     }
     pub fn unmapResource(self: Device, resource: *Resource) void {
         self.vtable.unmapResource(self.ptr, resource);

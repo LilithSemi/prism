@@ -749,3 +749,62 @@ test "apple GPU decodes an sRGB texture to linear on read" {
         }
     }
 }
+
+test "apple GPU runs more passes than the ring holds and frees buffers they used" {
+    const gpa = std.testing.allocator;
+    if (!driver.isAvailable(std.testing.io)) return error.SkipZigTest;
+    const dev = try driver.createDevice(gpa, std.testing.io);
+    defer dev.deinit();
+    if (!dev.caps().graphics) return error.SkipZigTest;
+    const ctx = try dev.createContext();
+    defer ctx.deinit();
+    const vs_code = try glsl.compileForStage(gpa,
+        \\attribute vec2 p;
+        \\void main() { gl_Position = vec4(p * 0.8, 0.0, 1.0); }
+    , .vertex);
+    defer gpa.free(vs_code);
+    const fs_code = try glsl.compileForStage(gpa,
+        \\precision mediump float;
+        \\void main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 0.0); }
+    , .fragment);
+    defer gpa.free(fs_code);
+    const vs = try dev.createShaderModule(.{ .stage = .vertex, .code = vs_code });
+    defer dev.destroyShaderModule(vs);
+    const fs = try dev.createShaderModule(.{ .stage = .fragment, .code = fs_code });
+    defer dev.destroyShaderModule(fs);
+    const pipe = try dev.createPipeline(.{
+        .vertex = vs,
+        .fragment = fs,
+        .color_format = .rgba8_unorm,
+        .vertex_layout = .{ .stride = 8, .attributes = &.{.{ .location = 0, .format = .r32g32_float, .offset = 0 }} },
+    });
+    defer dev.destroyPipeline(pipe);
+    const vertices = [_][2]f32{ .{ -1, -1 }, .{ 3, -1 }, .{ -1, 3 } };
+    const cb = try ctx.beginCommands();
+    defer cb.deinit();
+
+    // Each pass gets its own target and a vertex buffer that is destroyed right after the submit.
+    var targets: [12]*hal.Resource = undefined;
+    for (&targets, 0..) |*target, i| {
+        target.* = try dev.createResource(.{ .image = .{ .width = 32, .height = 32, .format = .rgba8_unorm, .usage = .{ .render_target = true } } });
+        const vb = try dev.createResource(.{ .buffer = .{ .size = @sizeOf(@TypeOf(vertices)), .usage = .{ .vertex = true } } });
+        @memcpy(try dev.mapResource(vb), std.mem.asBytes(&vertices));
+        cb.reset();
+        try cb.setRenderTarget(target.*);
+        try cb.clear(.{ .r = 0, .g = @as(f32, @floatFromInt(i)) / 16, .b = 0, .a = 1 });
+        try cb.bindPipeline(pipe);
+        try cb.bindVertexBuffer(vb);
+        try cb.draw(3, 0);
+        try ctx.submit(cb);
+        dev.destroyResource(vb);
+    }
+    for (targets, 0..) |target, i| {
+        defer dev.destroyResource(target);
+        const pixels = try dev.mapResource(target);
+        try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 0 }, pixels[(16 * 32 + 16) * 4 ..][0..4]);
+        const green: i16 = @intFromFloat(@round(@as(f32, @floatFromInt(i)) / 16 * 255));
+        try std.testing.expect(@abs(@as(i16, pixels[1]) - green) <= 1);
+        try std.testing.expectEqual(@as(u8, 0), pixels[0]);
+        try std.testing.expectEqual(@as(u8, 255), pixels[3]);
+    }
+}
