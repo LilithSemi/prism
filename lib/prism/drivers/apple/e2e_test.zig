@@ -684,3 +684,64 @@ test "apple native compiler accepts the full lambert shader with texture, light 
     defer gpa.free(code);
     _ = try @import("graphics.zig").compile(gpa, code, .fragment, .{ .stride = 0, .attributes = &.{} }, .rgba8_unorm);
 }
+
+test "apple GPU decodes an sRGB texture to linear on read" {
+    const gpa = std.testing.allocator;
+    if (!driver.isAvailable(std.testing.io)) return error.SkipZigTest;
+    const dev = try driver.createDevice(gpa, std.testing.io);
+    defer dev.deinit();
+    const ctx = try dev.createContext();
+    defer ctx.deinit();
+    const vs_code = try glsl.compileForStage(gpa,
+        \\attribute vec2 p;
+        \\varying vec2 texcoord;
+        \\void main() { gl_Position = vec4(p, 0.0, 1.0); texcoord = p * 0.5 + 0.5; }
+    , .vertex);
+    defer gpa.free(vs_code);
+    const fs_code = try glsl.compileForStage(gpa,
+        \\precision mediump float;
+        \\uniform sampler2D image;
+        \\varying vec2 texcoord;
+        \\void main() { gl_FragColor = texture2D(image, texcoord); }
+    , .fragment);
+    defer gpa.free(fs_code);
+    const vs = try dev.createShaderModule(.{ .stage = .vertex, .code = vs_code });
+    defer dev.destroyShaderModule(vs);
+    const fs = try dev.createShaderModule(.{ .stage = .fragment, .code = fs_code });
+    defer dev.destroyShaderModule(fs);
+    const pipe = try dev.createPipeline(.{
+        .vertex = vs,
+        .fragment = fs,
+        .color_format = .rgba8_unorm,
+        .vertex_layout = .{ .stride = 8, .attributes = &.{.{ .location = 0, .format = .r32g32_float, .offset = 0 }} },
+    });
+    defer dev.destroyPipeline(pipe);
+    const vertices = [_][2]f32{ .{ -1, -1 }, .{ 3, -1 }, .{ -1, 3 } };
+    const vb = try dev.createResource(.{ .buffer = .{ .size = @sizeOf(@TypeOf(vertices)) } });
+    defer dev.destroyResource(vb);
+    @memcpy(try dev.mapResource(vb), std.mem.asBytes(&vertices));
+    const color = try dev.createResource(.{ .image = .{ .width = 64, .height = 64, .format = .rgba8_unorm } });
+    defer dev.destroyResource(color);
+    const cb = try ctx.beginCommands();
+    defer cb.deinit();
+    // One level uses the linear layout, a full chain uses the tiled layout.
+    for ([_]u8{ 1, 3 }) |levels| {
+        const image = try dev.createResource(.{ .image = .{ .width = 4, .height = 4, .format = .rgba8_srgb, .mip_levels = levels, .usage = .{ .sampled = true } } });
+        defer dev.destroyResource(image);
+        const texels = try dev.mapResource(image);
+        var i: usize = 0;
+        while (i < hal.mipChainBytes(4, 4, levels, 4)) : (i += 4) @memcpy(texels[i..][0..4], &[_]u8{ 188, 188, 188, 188 });
+        cb.reset();
+        try cb.setRenderTarget(color);
+        try cb.clear(.{ .r = 0, .g = 0, .b = 0, .a = 1 });
+        try cb.bindPipeline(pipe);
+        try cb.bindVertexBuffer(vb);
+        try cb.bindTexture(.{ .binding = 2, .image = image, .mip_filter = if (levels > 1) .linear else .none, .max_anisotropy = 8 });
+        try cb.draw(3, 0);
+        try ctx.submit(cb);
+        const pixel = (try dev.mapResource(color))[(32 * 64 + 32) * 4 ..][0..4];
+        // sRGB 188 is linear 0.503. Alpha has no transfer function.
+        for (pixel[0..3]) |c| try std.testing.expect(c >= 127 and c <= 130);
+        try std.testing.expectEqual(@as(u8, 188), pixel[3]);
+    }
+}

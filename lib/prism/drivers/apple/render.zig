@@ -216,7 +216,8 @@ fn textureDescriptor(out: []u8, binding: hal.TextureBinding, image: *Resource, v
     const first = @min(binding.base_level, image.desc.image.mip_levels - 1);
     const last = @min(binding.max_level, image.desc.image.mip_levels - 1);
     put64(out, 0, 2 | (if (mipmaps) @as(u64, 2 << 4) else 0) | (0x28 << 6) | channels | (@as(u64, image.width - 1) << 28) | (@as(u64, image.height - 1) << 42) | (@as(u64, first) << 56) | (@as(u64, last) << 60));
-    put64(out, 8, ((va >> 4) << 2) | (if (mipmaps) @as(u64, 1 << 38) else @as(u64, (stride - 16) / 16) << 46));
+    const decode_srgb: u64 = @intFromBool(image.format == .rgba8_srgb);
+    put64(out, 8, ((va >> 4) << 2) | (decode_srgb << 44) | (if (mipmaps) @as(u64, 1 << 38) else @as(u64, (stride - 16) / 16) << 46));
     put64(out, 16, 0);
 }
 
@@ -228,13 +229,15 @@ fn samplerDescriptor(out: []u8, binding: hal.TextureBinding) void {
         .nearest => 1,
         .linear => 2,
     };
-    put64(out, 0, min_lod | (max_lod << 10) | (mip << 27) | (@as(u64, @intFromBool(binding.filter == .linear)) << 23) |
+    const anisotropy: u64 = std.math.log2_int(u32, @intFromFloat(std.math.clamp(binding.max_anisotropy, 1, 16)));
+    put64(out, 0, min_lod | (max_lod << 10) | (anisotropy << 20) | (mip << 27) | (@as(u64, @intFromBool(binding.filter == .linear)) << 23) |
         (@as(u64, @intFromBool(binding.min_filter == .linear)) << 25) |
         (wrap(binding.address_u) << 29) | (wrap(binding.address_v) << 32));
 }
 
 pub fn validate(target: *Resource, draws: []const Draw) hal.Error!void {
     if (target.kind != .image) return error.InvalidArgument;
+    if (target.format == .rgba8_srgb) return error.Unsupported;
     if (draws.len > max_draws) return error.Unsupported;
     var vs_bytes: usize = 0;
     var fs_bytes: usize = 0;
@@ -247,7 +250,11 @@ pub fn validate(target: *Resource, draws: []const Draw) hal.Error!void {
             for (0..8) |unit| if (program.texture_mask & (@as(u8, 1) << @intCast(unit)) != 0) {
                 const binding = draw.textures[unit] orelse return error.InvalidArgument;
                 const image: *Resource = @ptrCast(@alignCast(binding.image));
-                if (image.kind != .image or (image.format != .rgba8_unorm and image.format != .bgra8_unorm)) return error.Unsupported;
+                if (image.kind != .image) return error.Unsupported;
+                switch (image.format) {
+                    .rgba8_unorm, .rgba8_srgb, .bgra8_unorm => {},
+                    else => return error.Unsupported,
+                }
             };
         }
         if (draw.pipeline.color_format != target.format) return error.InvalidArgument;
@@ -574,4 +581,12 @@ test "address patching writes both halves and leaves other bytes alone" {
     try patchProgram(&bytes, &program, &.{ 0, 0x2_0000_1000 });
     try std.testing.expectEqual(@as(u32, 0x1000), std.mem.readInt(u32, bytes[2..6], .little));
     try std.testing.expectEqual(@as(u32, 2), std.mem.readInt(u32, bytes[10..14], .little));
+}
+
+test "apple sampler descriptor stores anisotropy as a power of two" {
+    var out: [8]u8 = undefined;
+    for ([_][2]f32{ .{ 0, 0 }, .{ 1, 0 }, .{ 2, 1 }, .{ 7, 2 }, .{ 8, 3 }, .{ 16, 4 }, .{ 64, 4 } }) |case| {
+        samplerDescriptor(&out, .{ .binding = 0, .image = undefined, .max_anisotropy = case[0] });
+        try std.testing.expectEqual(@as(u64, @intFromFloat(case[1])), (std.mem.readInt(u64, &out, .little) >> 20) & 7);
+    }
 }

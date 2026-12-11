@@ -77,7 +77,7 @@ pub const Device = struct {
 
     /// Formats the AGX render/texture path supports. RGBA8 / BGRA8 unorm are
     /// the proven 8-bit color formats (the clear render pass writes linear RGBA8).
-    const supported_formats = [_]hal.Format{ .rgba8_unorm, .bgra8_unorm, .depth32_float };
+    const supported_formats = [_]hal.Format{ .rgba8_unorm, .rgba8_srgb, .bgra8_unorm, .depth32_float };
 
     fn caps(ptr: *anyopaque) hal.DeviceCaps {
         const self: *Device = @ptrCast(@alignCast(ptr));
@@ -117,7 +117,12 @@ pub const Device = struct {
             .image => |i| {
                 if (i.width == 0 or i.height == 0 or i.width > 16384 or i.height > 16384)
                     return error.InvalidArgument;
-                if (i.format != .rgba8_unorm and i.format != .bgra8_unorm and i.format != .depth32_float) return error.Unsupported;
+                switch (i.format) {
+                    .rgba8_unorm, .bgra8_unorm, .depth32_float => {},
+                    // Sampled only: the PBE descriptor does not encode sRGB on write.
+                    .rgba8_srgb => if (i.usage.render_target) return error.Unsupported,
+                    else => return error.Unsupported,
+                }
                 if (i.samples != 1 or i.mip_levels == 0 or i.mip_levels > 1 + std.math.log2_int(u32, @max(i.width, i.height)) or i.cube or i.depth != 1 or i.array)
                     return error.Unsupported;
             },
@@ -427,6 +432,8 @@ test "apple resource descriptors reject unsupported layouts before allocation" {
     try Device.validateResourceDesc(.{ .image = .{ .width = 64, .height = 64, .format = .depth32_float } });
     try std.testing.expectError(error.Unsupported, Device.validateResourceDesc(.{ .image = .{ .width = 64, .height = 64, .format = .rgba8_unorm, .samples = 4 } }));
     try Device.validateResourceDesc(.{ .image = .{ .width = 64, .height = 64, .format = .rgba8_unorm, .mip_levels = 2 } });
+    try Device.validateResourceDesc(.{ .image = .{ .width = 64, .height = 64, .format = .rgba8_srgb, .mip_levels = 7, .usage = .{ .sampled = true } } });
+    try std.testing.expectError(error.Unsupported, Device.validateResourceDesc(.{ .image = .{ .width = 64, .height = 64, .format = .rgba8_srgb, .usage = .{ .render_target = true } } }));
 }
 
 test "apple GPU triangle probe from the extracted library" {
