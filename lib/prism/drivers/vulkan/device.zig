@@ -14,6 +14,7 @@ extern "vulkan" fn vkDestroyInstance(vk.Instance, ?*const vk.AllocationCallbacks
 extern "vulkan" fn vkEnumeratePhysicalDevices(vk.Instance, *u32, ?[*]vk.PhysicalDevice) callconv(.c) vk.Result;
 extern "vulkan" fn vkGetPhysicalDeviceQueueFamilyProperties(vk.PhysicalDevice, *u32, ?[*]vk.QueueFamilyProperties) callconv(.c) void;
 extern "vulkan" fn vkGetPhysicalDeviceProperties(vk.PhysicalDevice, *vk.PhysicalDeviceProperties) callconv(.c) void;
+extern "vulkan" fn vkGetPhysicalDeviceFeatures(vk.PhysicalDevice, *vk.PhysicalDeviceFeatures) callconv(.c) void;
 extern "vulkan" fn vkGetPhysicalDeviceMemoryProperties(vk.PhysicalDevice, *vk.PhysicalDeviceMemoryProperties) callconv(.c) void;
 extern "vulkan" fn vkCreateDevice(vk.PhysicalDevice, *const vk.DeviceCreateInfo, ?*const vk.AllocationCallbacks, *vk.Device) callconv(.c) vk.Result;
 extern "vulkan" fn vkDestroyDevice(vk.Device, ?*const vk.AllocationCallbacks) callconv(.c) void;
@@ -84,7 +85,7 @@ extern "vulkan" fn vkCreateSemaphore(vk.Device, *const vk.SemaphoreCreateInfo, ?
 extern "vulkan" fn vkDestroySemaphore(vk.Device, vk.Semaphore, ?*const vk.AllocationCallbacks) callconv(.c) void;
 extern "vulkan" fn vkCmdBlitImage(vk.CommandBuffer, vk.Image, vk.ImageLayout, vk.Image, vk.ImageLayout, u32, [*]const vk.ImageBlit, vk.Filter) callconv(.c) void;
 
-const formats = [_]hal.Format{ .rgba8_unorm, .bgra8_unorm };
+const formats = [_]hal.Format{ .rgba8_unorm, .rgba8_srgb, .bgra8_unorm };
 
 /// Uniform blocks bound at 0 (vertex stage) and 1 (fragment stage). The texture sits at binding 2.
 const uniform_binding_count = 2;
@@ -105,6 +106,7 @@ pub const Device = struct {
     descriptor_layout: vk.DescriptorSetLayout,
     pipeline_layout: vk.PipelineLayout,
     samplers: std.ArrayListUnmanaged(CachedSampler),
+    anisotropy_enabled: bool,
 
     const ResourceKind = enum { buffer, image };
     const Resource = struct {
@@ -162,7 +164,9 @@ pub const Device = struct {
         }
         fn setRenderTarget(ptr: *anyopaque, target: *hal.Resource) hal.Error!void {
             const self: *RecordedCommands = @ptrCast(@alignCast(ptr));
-            try self.append(.{ .set_render_target = resource(target) });
+            const value = resource(target);
+            if (value.format == .rgba8_srgb) return error.Unsupported;
+            try self.append(.{ .set_render_target = value });
         }
         fn setDepthTarget(ptr: *anyopaque, depth: *hal.Resource, clear_value: ?f32) hal.Error!void {
             const self: *RecordedCommands = @ptrCast(@alignCast(ptr));
@@ -319,6 +323,10 @@ pub const Device = struct {
             .p_queue_priorities = @ptrCast(&priority),
         };
         const device_extensions = [_][*:0]const u8{"VK_KHR_swapchain"};
+        var supported: vk.PhysicalDeviceFeatures = undefined;
+        vkGetPhysicalDeviceFeatures(selected_physical, &supported);
+        var features = std.mem.zeroes(vk.PhysicalDeviceFeatures);
+        features.sampler_anisotropy = supported.sampler_anisotropy;
         var device_info: vk.DeviceCreateInfo = .{
             .flags = .{},
             .queue_create_info_count = 1,
@@ -327,7 +335,7 @@ pub const Device = struct {
             .pp_enabled_layer_names = null,
             .enabled_extension_count = device_extensions.len,
             .pp_enabled_extension_names = &device_extensions,
-            .p_enabled_features = null,
+            .p_enabled_features = &features,
         };
         var logical: vk.Device = undefined;
         try check(vkCreateDevice(selected_physical, &device_info, null, &logical));
@@ -354,6 +362,7 @@ pub const Device = struct {
             .descriptor_layout = .null,
             .pipeline_layout = .null,
             .samplers = .empty,
+            .anisotropy_enabled = features.sampler_anisotropy != .false,
         };
         errdefer self.destroySharedObjects();
         try self.createSharedObjects();
@@ -474,6 +483,7 @@ pub const Device = struct {
         lod_bias: f32,
         min_lod: f32,
         max_lod: f32,
+        max_anisotropy: f32,
     };
     const CachedSampler = struct { key: SamplerKey, sampler: vk.Sampler };
 
@@ -487,6 +497,7 @@ pub const Device = struct {
             .lod_bias = binding.lod_bias,
             .min_lod = binding.min_lod,
             .max_lod = binding.max_lod,
+            .max_anisotropy = if (self.anisotropy_enabled) std.math.clamp(binding.max_anisotropy, 1, self.properties.limits.max_sampler_anisotropy) else 1,
         };
         for (self.samplers.items) |cached| {
             if (std.meta.eql(cached.key, key)) return cached.sampler;
@@ -524,8 +535,8 @@ pub const Device = struct {
             .address_mode_v = vkAddress(key.address_v),
             .address_mode_w = .clamp_to_edge,
             .mip_lod_bias = key.lod_bias,
-            .anisotropy_enable = .false,
-            .max_anisotropy = 1,
+            .anisotropy_enable = if (key.max_anisotropy > 1) .true else .false,
+            .max_anisotropy = key.max_anisotropy,
             .compare_enable = .false,
             .compare_op = .always,
             .min_lod = if (mipmapped) @max(key.min_lod, 0) else 0,
@@ -619,7 +630,8 @@ pub const Device = struct {
     }
     fn createImageResource(self: *Device, desc: anytype) hal.Error!*Resource {
         const is_depth = desc.format == .depth32_float;
-        if ((desc.format != .rgba8_unorm and !is_depth) or desc.samples != 1 or desc.depth != 1 or desc.cube or desc.array) return error.Unsupported;
+        const is_srgb = desc.format == .rgba8_srgb;
+        if ((desc.format != .rgba8_unorm and !is_srgb and !is_depth) or (is_srgb and desc.usage.render_target) or desc.samples != 1 or desc.depth != 1 or desc.cube or desc.array) return error.Unsupported;
         if (desc.mip_levels == 0 or desc.mip_levels > 16 or desc.mip_levels > hal.mipLevelCount(desc.width, desc.height)) return error.Unsupported;
         const levels = desc.mip_levels;
         if (is_depth and levels != 1) return error.Unsupported;
@@ -629,13 +641,13 @@ pub const Device = struct {
         var image_info: vk.ImageCreateInfo = .{
             .flags = .{},
             .image_type = .@"2d",
-            .format = if (is_depth) .d32_sfloat else .r8g8b8a8_unorm,
+            .format = vkImageFormat(desc.format),
             .extent = .{ .width = desc.width, .height = desc.height, .depth = 1 },
             .mip_levels = levels,
             .array_layers = 1,
             .samples = .{ .@"1" = true },
             .tiling = .optimal,
-            .usage = .{ .transfer_src = true, .transfer_dst = true, .sampled = true, .color_attachment = !is_depth, .depth_stencil_attachment = is_depth },
+            .usage = .{ .transfer_src = true, .transfer_dst = true, .sampled = true, .color_attachment = !is_depth and !is_srgb, .depth_stencil_attachment = is_depth },
             .sharing_mode = .exclusive,
             .queue_family_index_count = 0,
             .p_queue_family_indices = null,
@@ -652,7 +664,7 @@ pub const Device = struct {
         try check(vkAllocateMemory(self.device, &alloc_info, null, &image_memory));
         errdefer vkFreeMemory(self.device, image_memory, null);
         try check(vkBindImageMemory(self.device, image, image_memory, 0));
-        const image_view = try self.createImageView(image, if (is_depth) .depth else .identity, levels);
+        const image_view = try self.createImageView(image, desc.format, if (is_depth) .depth else .identity, levels);
         errdefer vkDestroyImageView(self.device, image_view, null);
         const value = self.gpa.create(Resource) catch return error.OutOfMemory;
         value.* = .{
@@ -677,7 +689,15 @@ pub const Device = struct {
     }
 
     const ViewKind = enum { identity, coverage, depth };
-    fn createImageView(self: *Device, image: vk.Image, kind: ViewKind, levels: u8) hal.Error!vk.ImageView {
+    fn vkImageFormat(format: hal.Format) vk.Format {
+        return switch (format) {
+            .depth32_float => .d32_sfloat,
+            .rgba8_srgb => .r8g8b8a8_srgb,
+            else => .r8g8b8a8_unorm,
+        };
+    }
+
+    fn createImageView(self: *Device, image: vk.Image, format: hal.Format, kind: ViewKind, levels: u8) hal.Error!vk.ImageView {
         const identity = .identity;
         const components: vk.ComponentMapping = switch (kind) {
             .identity => .{ .r = identity, .g = identity, .b = identity, .a = identity },
@@ -688,7 +708,7 @@ pub const Device = struct {
             .flags = .{},
             .image = image,
             .view_type = .@"2d",
-            .format = if (kind == .depth) .d32_sfloat else .r8g8b8a8_unorm,
+            .format = vkImageFormat(format),
             .components = components,
             .subresource_range = .{ .aspect_mask = if (kind == .depth) .{ .depth = true } else .{ .color = true }, .base_mip_level = 0, .level_count = levels, .base_array_layer = 0, .layer_count = 1 },
         };
@@ -1151,7 +1171,7 @@ pub const Device = struct {
         if (std.meta.eql(swizzle, [4]hal.Swizzle{ .r, .g, .b, .a })) return texture.image_view;
         const coverage = [4]hal.Swizzle{ .one, .one, .one, .r };
         if (!std.meta.eql(swizzle, coverage)) return error.Unsupported;
-        if (texture.coverage_view == .null) texture.coverage_view = try self.createImageView(texture.image, .coverage, texture.mip_levels);
+        if (texture.coverage_view == .null) texture.coverage_view = try self.createImageView(texture.image, texture.format, .coverage, texture.mip_levels);
         return texture.coverage_view;
     }
     fn upload(self: *Device, image: *Resource) hal.Error!void {
@@ -1528,6 +1548,9 @@ const SampleCase = struct {
     address: hal.AddressMode,
     mip_filter: hal.MipFilter,
     lod_bias: f32,
+    format: hal.Format = .rgba8_unorm,
+    max_anisotropy: f32 = 1,
+    flat: ?[4]u8 = null,
 };
 
 /// Draw a full-target quad with UVs spanning 0..2 and return the RGBA pixel at (`x`, `y`).
@@ -1566,10 +1589,13 @@ fn sampleAt(gpa: std.mem.Allocator, case: SampleCase, x: u32, y: u32) !?[4]u8 {
     defer dev.destroyPipeline(pipe);
 
     const size = case.texture_size;
-    const tex = try dev.createResource(.{ .image = .{ .width = size, .height = size, .format = .rgba8_unorm, .usage = .{ .sampled = true }, .mip_levels = case.levels } });
+    const tex = try dev.createResource(.{ .image = .{ .width = size, .height = size, .format = case.format, .usage = .{ .sampled = true }, .mip_levels = case.levels } });
     defer dev.destroyResource(tex);
     const texels = try dev.mapResource(tex);
-    if (case.levels == 1) {
+    if (case.flat) |color| {
+        var i: usize = 0;
+        while (i < hal.mipChainBytes(size, size, case.levels, 4)) : (i += 4) @memcpy(texels[i..][0..4], &color);
+    } else if (case.levels == 1) {
         // 2x2: red, green / blue, white.
         const checker = [_]u8{ 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255 };
         @memcpy(texels[0..checker.len], &checker);
@@ -1612,6 +1638,7 @@ fn sampleAt(gpa: std.mem.Allocator, case: SampleCase, x: u32, y: u32) !?[4]u8 {
         .address_u = case.address,
         .address_v = case.address,
         .lod_bias = case.lod_bias,
+        .max_anisotropy = case.max_anisotropy,
     });
     try cb.draw(6, 0);
     try ctx.submit(cb);
@@ -1626,6 +1653,17 @@ test "Vulkan sampler: repeat wraps and clamp holds the edge texel" {
     try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, &wrapped);
     const clamped = (try sampleAt(gpa, .{ .texture_size = 2, .levels = 1, .address = .clamp_to_edge, .mip_filter = .none, .lod_bias = 0 }, 5, 1)).?;
     try std.testing.expectEqualSlices(u8, &.{ 0, 255, 0, 255 }, &clamped);
+}
+
+test "Vulkan sRGB texture decodes to linear on read" {
+    const gpa = std.testing.allocator;
+    for ([_]u8{ 1, 3 }) |levels| {
+        const case: SampleCase = .{ .texture_size = 4, .levels = levels, .address = .repeat, .mip_filter = if (levels > 1) .linear else .none, .lod_bias = 0, .format = .rgba8_srgb, .max_anisotropy = 8, .flat = @splat(188) };
+        const pixel = (try sampleAt(gpa, case, 1, 1)) orelse return error.SkipZigTest;
+        // sRGB 188 is linear 0.503. Alpha has no transfer function.
+        for (pixel[0..3]) |c| try std.testing.expect(c >= 127 and c <= 130);
+        try std.testing.expectEqual(@as(u8, 188), pixel[3]);
+    }
 }
 
 test "Vulkan mip chain: the LOD bias selects a coarser level" {
