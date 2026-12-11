@@ -253,14 +253,7 @@ pub const Context = struct {
                     .fragment_uniforms = planned.uniforms[1],
                 };
                 for (planned.textures, 0..) |maybe, slot| if (maybe) |binding| {
-                    native.textures[slot] = .{
-                        .image = textureImage(binding.image),
-                        .swizzle = packedSwizzle(binding.swizzle),
-                        .min_filter = samplerFilter(binding.min_filter),
-                        .mag_filter = samplerFilter(binding.filter),
-                        .address_u = samplerAddress(binding.address_u),
-                        .address_v = samplerAddress(binding.address_v),
-                    };
+                    native.textures[slot] = nativeTexture(binding);
                 };
             }
             // A trailing clear still has an effect when no later visible draw
@@ -445,8 +438,7 @@ fn plan(gpa: std.mem.Allocator, buffer: *const CommandBuffer) hal.Error!Work {
         .bind_uniform_buffer => |binding| work.uniforms[binding.binding] = binding.bytes,
         .bind_texture => |binding| {
             const texture: *Resource = @ptrCast(@alignCast(binding.image));
-            if (texture.kind != .image or texture.format != .rgba8_unorm or
-                binding.mip_filter != .none or
+            if (texture.kind != .image or (texture.format != .rgba8_unorm and texture.format != .rgba8_srgb) or
                 binding.base_level != 0 or binding.lod_bias != 0 or
                 binding.compare_enable)
                 return error.Unsupported;
@@ -516,6 +508,26 @@ fn textureImage(handle: *hal.Resource) mali.Image {
         .width = @intCast(resource.width),
         .height = @intCast(resource.height),
         .row_stride = resource.row_stride,
+    };
+}
+
+fn nativeTexture(binding: hal.TextureBinding) @import("native_draw.zig").Texture {
+    const resource = bindingResource(binding);
+    const levels = resource.mip_levels;
+    const max_level: f32 = @floatFromInt(@min(binding.max_level, levels - 1));
+    return .{
+        .image = textureImage(binding.image),
+        .swizzle = packedSwizzle(binding.swizzle),
+        .min_filter = samplerFilter(binding.min_filter),
+        .mag_filter = samplerFilter(binding.filter),
+        .address_u = samplerAddress(binding.address_u),
+        .address_v = samplerAddress(binding.address_v),
+        .srgb = resource.format == .rgba8_srgb,
+        .planes = if (levels > 1) resource.bo.gpu_va + Resource.planeTableOffset(resource.width, resource.height, levels) else 0,
+        .levels = levels,
+        .mip_filter = binding.mip_filter,
+        .min_lod = binding.min_lod,
+        .max_lod = @min(binding.max_lod, max_level),
     };
 }
 
@@ -871,26 +883,30 @@ test "Mali HAL renders padded vertex layouts with Luanti alpha blending and cull
 }
 
 test "Mali HAL links Luanti 2D color by name and executes projection and BGRA swizzle" {
-    try runLuanti2D(false, false, false, null);
+    try runLuanti2D(false, false, false, null, false);
 }
 
 test "Mali HAL executes Luanti texture-enable uniform and tinted sampling" {
-    try runLuanti2D(true, false, false, null);
+    try runLuanti2D(true, false, false, null, false);
 }
 
 test "Mali HAL samples two independently bound textures" {
-    try runLuanti2D(true, true, false, null);
+    try runLuanti2D(true, true, false, null, false);
 }
 
 test "Mali HAL conditional discard preserves untaken branch coverage" {
-    try runLuanti2D(false, false, true, null);
+    try runLuanti2D(false, false, true, null, false);
 }
 
 test "Mali HAL applies an offset viewport and clips oversized triangles to it" {
-    try runLuanti2D(false, false, false, .{ .x = 4, .y = 8, .width = 16, .height = 16 });
+    try runLuanti2D(false, false, false, .{ .x = 4, .y = 8, .width = 16, .height = 16 }, false);
 }
 
-fn runLuanti2D(textured: bool, dual: bool, discarding: bool, viewport: ?hal.Viewport) !void {
+test "Mali HAL decodes a mipmapped sRGB texture to linear on read" {
+    try runLuanti2D(true, false, false, null, true);
+}
+
+fn runLuanti2D(textured: bool, dual: bool, discarding: bool, viewport: ?hal.Viewport, srgb: bool) !void {
     const gpa = std.testing.allocator;
     const dev = Device.create(gpa) catch return error.SkipZigTest;
     defer dev.deinit();
@@ -1003,9 +1019,13 @@ fn runLuanti2D(textured: bool, dual: bool, discarding: bool, viewport: ?hal.View
     defer ctx.deinit();
     const depth = if (discarding) try dev.createResource(.{ .image = .{ .width = 32, .height = 32, .format = .depth32_float, .usage = .{ .render_target = true } } }) else null;
     defer if (depth) |resource| dev.destroyResource(resource);
-    const texture = try dev.createResource(.{ .image = .{ .width = 1, .height = 1, .format = .rgba8_unorm, .usage = .{ .sampled = true } } });
+    const texture = try dev.createResource(.{ .image = if (srgb)
+        .{ .width = 4, .height = 4, .format = .rgba8_srgb, .mip_levels = 3, .usage = .{ .sampled = true } }
+    else
+        .{ .width = 1, .height = 1, .format = .rgba8_unorm, .usage = .{ .sampled = true } } });
     defer dev.destroyResource(texture);
-    @memcpy((try dev.mapResource(texture))[0..4], &[_]u8{ 128, 64, 255, 128 });
+    const texels = try dev.mapResource(texture);
+    if (srgb) @memset(texels, 188) else @memcpy(texels[0..4], &[_]u8{ 128, 64, 255, 128 });
     const overlay = try dev.createResource(.{ .image = .{ .width = 1, .height = 1, .format = .rgba8_unorm, .usage = .{ .sampled = true } } });
     defer dev.destroyResource(overlay);
     @memcpy((try dev.mapResource(overlay))[0..4], &[_]u8{ 64, 255, 128, 255 });
@@ -1026,7 +1046,7 @@ fn runLuanti2D(textured: bool, dual: bool, discarding: bool, viewport: ?hal.View
         // A later GLES upload to the same UBO must leave this draw's binding intact.
         const later_flag: f32 = if (enabled == 0) 1 else 0;
         @memcpy((try dev.mapResource(fs_uniforms))[0..4], std.mem.asBytes(&later_flag));
-        if (textured) try commands.bindTexture(.{ .image = texture, .binding = 2 });
+        if (textured) try commands.bindTexture(.{ .image = texture, .binding = 2, .mip_filter = if (srgb) .linear else .none });
         if (dual) try commands.bindTexture(.{ .image = overlay, .binding = 3 });
         try commands.bindVertexBuffer(vertex);
         try commands.draw(3, 0);
@@ -1036,7 +1056,7 @@ fn runLuanti2D(textured: bool, dual: bool, discarding: bool, viewport: ?hal.View
             const stored: f32 = @bitCast(std.mem.readInt(u32, (try dev.mapResource(resource))[(16 * 32 + 16) * 4 ..][0..4], .little));
             try std.testing.expectApproxEqAbs(@as(f32, if (enabled == 0) 1 else 0.5), stored, 0.0001);
         }
-        const expected: [4]f32 = if (discarding and enabled == 0) .{ 0, 0, 255, 255 } else if (discarding or enabled == 0) .{ 255, 128, 64, 191 } else if (dual) .{ 32, 32, 32, 96 } else .{ 128, 32, 64, 96 };
+        const expected: [4]f32 = if (discarding and enabled == 0) .{ 0, 0, 255, 255 } else if (discarding or enabled == 0) .{ 255, 128, 64, 191 } else if (dual) .{ 32, 32, 32, 96 } else if (srgb) .{ 128, 64, 32, 141 } else .{ 128, 32, 64, 96 };
         for (pixel, expected) |actual, channel_expected| try std.testing.expectApproxEqAbs(channel_expected, @as(f32, @floatFromInt(actual)), 2);
         if (viewport) |vp| {
             const mapped = try dev.mapResource(target);

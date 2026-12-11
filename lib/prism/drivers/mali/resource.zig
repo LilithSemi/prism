@@ -17,6 +17,7 @@ pub const Resource = struct {
     width: u32 = 0,
     height: u32 = 0,
     row_stride: u32 = 0,
+    mip_levels: u8 = 1,
     format: hal.Format = .rgba8_unorm,
     dma_fd: ?std.posix.fd_t = null,
 
@@ -51,17 +52,54 @@ pub const Resource = struct {
         self.cpu_shadow = null;
     }
 
+    pub const Level = struct { offset: usize, width: u32, height: u32, row_stride: u32 };
+
+    /// Position of a mip level in GPU memory. Each row is aligned to 64 bytes.
+    pub fn level(width: u32, height: u32, index: u8) Level {
+        var offset: usize = 0;
+        var i: u8 = 0;
+        while (true) : (i += 1) {
+            const size = hal.mipLevelSize(width, height, i);
+            const row_stride = std.mem.alignForward(u32, size[0] * 4, 64);
+            if (i == index) return .{ .offset = offset, .width = size[0], .height = size[1], .row_stride = row_stride };
+            offset += @as(usize, row_stride) * size[1];
+        }
+    }
+
+    /// A mipmapped image keeps one plane descriptor per level after its texels.
+    pub fn planeTableOffset(width: u32, height: u32, levels: u8) usize {
+        const last = level(width, height, levels - 1);
+        return last.offset + @as(usize, last.row_stride) * last.height;
+    }
+
     fn packRows(self: *Resource, shadow: []const u8) void {
-        const packed_stride = @as(usize, self.width) * 4;
-        for (0..self.height) |y| {
-            @memcpy(self.bo.cpu[y * self.row_stride ..][0..packed_stride], shadow[y * packed_stride ..][0..packed_stride]);
+        var packed_offset: usize = 0;
+        for (0..self.mip_levels) |i| {
+            const mip = level(self.width, self.height, @intCast(i));
+            const packed_stride = @as(usize, mip.width) * 4;
+            for (0..mip.height) |y| {
+                @memcpy(self.bo.cpu[mip.offset + y * mip.row_stride ..][0..packed_stride], shadow[packed_offset + y * packed_stride ..][0..packed_stride]);
+            }
+            packed_offset += packed_stride * mip.height;
         }
     }
 
     fn unpackRows(self: *Resource, shadow: []u8) void {
-        const packed_stride = @as(usize, self.width) * 4;
-        for (0..self.height) |y| {
-            @memcpy(shadow[y * packed_stride ..][0..packed_stride], self.bo.cpu[y * self.row_stride ..][0..packed_stride]);
+        var packed_offset: usize = 0;
+        for (0..self.mip_levels) |i| {
+            const mip = level(self.width, self.height, @intCast(i));
+            const packed_stride = @as(usize, mip.width) * 4;
+            for (0..mip.height) |y| {
+                @memcpy(shadow[packed_offset + y * packed_stride ..][0..packed_stride], self.bo.cpu[mip.offset + y * mip.row_stride ..][0..packed_stride]);
+            }
+            packed_offset += packed_stride * mip.height;
         }
     }
 };
+
+test "Mali mip chain packs each level at an aligned stride" {
+    try std.testing.expectEqual(Resource.Level{ .offset = 0, .width = 20, .height = 12, .row_stride = 128 }, Resource.level(20, 12, 0));
+    try std.testing.expectEqual(Resource.Level{ .offset = 1536, .width = 10, .height = 6, .row_stride = 64 }, Resource.level(20, 12, 1));
+    try std.testing.expectEqual(Resource.Level{ .offset = 1920, .width = 5, .height = 3, .row_stride = 64 }, Resource.level(20, 12, 2));
+    try std.testing.expectEqual(@as(usize, 2112), Resource.planeTableOffset(20, 12, 3));
+}

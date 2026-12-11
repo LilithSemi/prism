@@ -18,7 +18,60 @@ pub const Texture = struct {
     address_u: descriptors.SamplerLinearClamp.AddressMode = .clamp_to_edge,
     address_v: descriptors.SamplerLinearClamp.AddressMode = .clamp_to_edge,
     depth: bool = false,
+    srgb: bool = false,
+    /// GPU address of the plane table. Zero for a single-level image.
+    planes: u64 = 0,
+    levels: u8 = 1,
+    mip_filter: hal.MipFilter = .none,
+    min_lod: f32 = 0,
+    max_lod: f32 = 0,
+
+    const Descriptors = struct { texture: descriptors.TextureRgba8, sampler: descriptors.SamplerLinearClamp };
+
+    /// `plane` is the address of the single plane that a one-level image uses.
+    fn encode(self: Texture, plane: u64) Descriptors {
+        const mipmapped = self.planes != 0;
+        var texture = descriptors.TextureRgba8.initSwizzle(
+            self.image.width,
+            self.image.height,
+            if (mipmapped) self.planes else plane,
+            self.swizzle,
+        );
+        if (self.depth) texture.words[0] = 2 | (2 << 4) | (@as(u32, 0x000a_7000) << 10);
+        if (self.srgb) texture.words[0] |= 1 << 30;
+        var sampler = descriptors.SamplerLinearClamp.initState(self.min_filter, self.mag_filter, self.address_u, self.address_v);
+        if (mipmapped) {
+            const last: f32 = @floatFromInt(self.levels - 1);
+            texture.words[2] |= @as(u32, self.levels - 1) << 16;
+            texture.words[3] |= lodFixed(last) << 16;
+            if (self.mip_filter != .none) {
+                if (self.mip_filter == .linear) sampler.words[0] |= 3 << 30;
+                const max = std.math.clamp(self.max_lod, 0, last);
+                sampler.words[1] = lodFixed(std.math.clamp(self.min_lod, 0, max)) | (lodFixed(max) << 16);
+            }
+        }
+        return .{ .texture = texture, .sampler = sampler };
+    }
+
+    /// Unsigned LOD with 8 fraction bits.
+    fn lodFixed(lod: f32) u32 {
+        return @intFromFloat(lod * 256);
+    }
 };
+
+test "Mali texture descriptors carry sRGB and the mip range" {
+    const image: Image = .{ .bo = undefined, .width = 16, .height = 16, .row_stride = 64 };
+    const plain = (Texture{ .image = image }).encode(0x1000);
+    try std.testing.expectEqual(@as(u32, 0), plain.texture.words[0] & (1 << 30));
+    try std.testing.expectEqual(@as(u32, 0x1000), plain.texture.words[4]);
+    try std.testing.expectEqual(@as(u32, 0), plain.sampler.words[1]);
+    const mipped = (Texture{ .image = image, .srgb = true, .planes = 0x2000, .levels = 5, .mip_filter = .linear, .max_lod = 1000 }).encode(0x1000);
+    try std.testing.expectEqual(@as(u32, 1 << 30), mipped.texture.words[0] & (1 << 30));
+    try std.testing.expectEqual(@as(u32, 0x2000), mipped.texture.words[4]);
+    try std.testing.expectEqual(@as(u32, 4), (mipped.texture.words[2] >> 16) & 31);
+    try std.testing.expectEqual(@as(u32, 3), mipped.sampler.words[0] >> 30);
+    try std.testing.expectEqual(@as(u32, 4 * 256) << 16, mipped.sampler.words[1]);
+}
 const state_stride = 8192;
 /// Scratch storage is reusable after drawBatchCached's completion fence.
 /// Keep one per context so independent contexts never rewrite each other's work.
@@ -390,19 +443,7 @@ fn drawBatchClear(
         copyWords(state_cpu, fragment_resource_offset + 16, &descriptor_set_resource.words);
         for (0..8) |slot| if (textureAt(draw, slot)) |binding| {
             const texture = binding.image;
-            var texture_header = descriptors.TextureRgba8.initSwizzle(
-                texture.width,
-                texture.height,
-                state_va + texture_plane_offset + slot * 32,
-                binding.swizzle,
-            );
-            if (binding.depth) texture_header.words[0] = 2 | (2 << 4) | (@as(u32, 0x000a_7000) << 10);
-            const sampler = descriptors.SamplerLinearClamp.initState(
-                binding.min_filter,
-                binding.mag_filter,
-                binding.address_u,
-                binding.address_v,
-            );
+            const encoded = binding.encode(state_va + texture_plane_offset + slot * 32);
             const texture_size: u32 = @intCast(@as(u64, texture.row_stride) * texture.height);
             const plane = descriptors.GenericPlaneRgba8.init(
                 texture.bo.gpu_va,
@@ -411,8 +452,8 @@ fn drawBatchClear(
                 texture.width,
                 texture.height,
             );
-            copyWords(state_cpu, fragment_descriptors_offset + slot * 64, &texture_header.words);
-            copyWords(state_cpu, fragment_descriptors_offset + slot * 64 + 32, &sampler.words);
+            copyWords(state_cpu, fragment_descriptors_offset + slot * 64, &encoded.texture.words);
+            copyWords(state_cpu, fragment_descriptors_offset + slot * 64 + 32, &encoded.sampler.words);
             copyWords(state_cpu, texture_plane_offset + slot * 32, &plane.words);
         };
         copyWords(state_cpu, vertex_fau_offset, &vertex_fau);

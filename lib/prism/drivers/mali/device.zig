@@ -25,7 +25,7 @@ pub const Device = struct {
     session: mali.Session,
     pipeline_creations: u64 = 0,
 
-    const formats = [_]hal.Format{ .rgba8_unorm, .depth32_float };
+    const formats = [_]hal.Format{ .rgba8_unorm, .rgba8_srgb, .depth32_float };
 
     pub fn create(gpa: std.mem.Allocator) hal.Error!hal.Device {
         const self = gpa.create(Device) catch return error.OutOfMemory;
@@ -62,6 +62,35 @@ pub const Device = struct {
         return @import("context.zig").Context.create(@ptrCast(@alignCast(ptr)));
     }
 
+    fn validateImage(image: anytype) hal.Error!void {
+        if (image.width == 0 or image.height == 0 or image.width > std.math.maxInt(u16) or
+            image.height > std.math.maxInt(u16) or image.samples != 1 or image.cube or image.depth != 1 or image.array)
+            return error.Unsupported;
+        if (image.mip_levels == 0 or image.mip_levels > hal.mipLevelCount(image.width, image.height)) return error.Unsupported;
+        const sampled_only = image.format == .rgba8_srgb or image.mip_levels > 1;
+        if (sampled_only and image.usage.render_target) return error.Unsupported;
+        switch (image.format) {
+            .rgba8_unorm, .rgba8_srgb => {},
+            .depth32_float => if (image.mip_levels > 1) return error.Unsupported,
+            else => return error.Unsupported,
+        }
+    }
+
+    fn writePlaneTable(bo: mali.Bo, width: u32, height: u32, levels: u8) void {
+        const table = Resource.planeTableOffset(width, height, levels);
+        for (0..levels) |i| {
+            const mip = Resource.level(width, height, @intCast(i));
+            const plane = mali.descriptors.GenericPlaneRgba8.init(
+                bo.gpu_va + mip.offset,
+                mip.row_stride * mip.height,
+                mip.row_stride,
+                @intCast(mip.width),
+                @intCast(mip.height),
+            );
+            @memcpy(bo.cpu[table + i * @sizeOf(@TypeOf(plane.words)) ..][0..@sizeOf(@TypeOf(plane.words))], std.mem.asBytes(&plane.words));
+        }
+    }
+
     fn createResource(ptr: *anyopaque, desc: hal.ResourceDesc) hal.Error!*hal.Resource {
         const self: *Device = @ptrCast(@alignCast(ptr));
         const resource = self.gpa.create(Resource) catch return error.OutOfMemory;
@@ -72,6 +101,7 @@ pub const Device = struct {
         var height: u32 = 0;
         var row_stride: u32 = 0;
         var gpu_byte_size: usize = 0;
+        var mip_levels: u8 = 1;
         var format: hal.Format = .rgba8_unorm;
         switch (desc) {
             .buffer => |buffer| {
@@ -80,23 +110,27 @@ pub const Device = struct {
                 gpu_byte_size = byte_size;
             },
             .image => |image| {
-                if (image.width == 0 or image.height == 0 or image.width > std.math.maxInt(u16) or
-                    image.height > std.math.maxInt(u16) or (image.format != .rgba8_unorm and image.format != .depth32_float) or
-                    image.samples != 1 or image.mip_levels != 1 or image.cube or image.depth != 1 or image.array)
-                    return error.Unsupported;
+                try validateImage(image);
                 const packed_row = std.math.mul(u32, image.width, 4) catch return error.InvalidArgument;
                 row_stride = std.mem.alignForward(u32, packed_row, 64);
                 byte_size = std.math.mul(usize, packed_row, image.height) catch return error.InvalidArgument;
                 gpu_byte_size = std.math.mul(usize, row_stride, image.height) catch return error.InvalidArgument;
+                if (image.mip_levels > 1) {
+                    byte_size = hal.mipChainBytes(image.width, image.height, image.mip_levels, 4);
+                    gpu_byte_size = Resource.planeTableOffset(image.width, image.height, image.mip_levels) +
+                        @as(usize, image.mip_levels) * @sizeOf(mali.descriptors.GenericPlaneRgba8);
+                }
                 width = image.width;
                 height = image.height;
                 format = image.format;
+                mip_levels = image.mip_levels;
             },
         }
         const bo = self.session.allocBo(gpu_byte_size, allocationOptions(desc)) catch |err| return merr(err);
         errdefer self.session.freeBo(bo);
         @memset(bo.cpu, 0);
-        const cpu_shadow = if (row_stride != 0 and row_stride != width * 4)
+        if (mip_levels > 1) writePlaneTable(bo, width, height, mip_levels);
+        const cpu_shadow = if (row_stride != 0 and (row_stride != width * 4 or mip_levels > 1))
             self.gpa.alloc(u8, byte_size) catch return error.OutOfMemory
         else
             null;
@@ -111,6 +145,7 @@ pub const Device = struct {
             .width = width,
             .height = height,
             .row_stride = row_stride,
+            .mip_levels = mip_levels,
             .format = format,
         };
         return @ptrCast(resource);
