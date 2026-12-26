@@ -21,12 +21,12 @@
             .hash = "asahi-0.1.0-pewgrkU9BQDAWLlCdh3xp616UHNuyq5b7u6ykk66YGCo",
         },
         .vulcan = .{
-            .url = "git+https://git.lilithsemi.com/LilithSemi/vulcan#e39393f2be56083499302758c751102890218fec",
-            .hash = "vulcan-0.0.0-d6EfZAIJ4wBPtQjbOjtDIVJoMgW9JBanUdnTXQvDXIXc",
+            .url = "git+https://git.lilithsemi.com/LilithSemi/vulcan#b4747566ef238a24ba4957e6ff06b3c473810f2c",
+            .hash = "vulcan-0.0.0-d6EfZCAT5gDNMCbtTeM1sRStDBHjpoeNVZmV-rTLdmcG",
         },
         .drm = .{
-            .url = "git+https://git.lilithsemi.com/LilithSemi/drm.zig#2052f9db78f1ceddc7fd378aaf464467adcd3ee8",
-            .hash = "drm-0.1.0-ObSCT5MIAQDFo1jPV8V9pDsBZtveE6ZB1OOxy7ehbr_J",
+            .url = "git+https://git.lilithsemi.com/LilithSemi/drm.zig#34d2cf5b757f72dae74c0774e71638f2a3e7ce56",
+            .hash = "drm-0.1.0-ObSCT7oQAQCpca-tWZHYfmieCCrNZdAF4dtBB-F5jr5g",
         },
         .gbm = .{
             .url = "git+https://git.lilithsemi.com/LilithSemi/gbm.zig#ca086aa6ceb77006abc4a6396ffd744bb6e11a5a",
