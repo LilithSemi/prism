@@ -161,21 +161,19 @@ pub fn sampleTextureShadow(desc: *const TexDesc, u: f32, v: f32, req_lod: f32, d
     if (lw == 0 or lh == 0) return 0; // unbound sampler: fully occluded (defined, no crash)
     // The mag/min filter decides single-tap vs PCF. Either being linear enables PCF.
     if (desc.filter != .linear and desc.min_filter != .linear) {
-        const x = wrap(@intFromFloat(@floor(u * @as(f32, @floatFromInt(lw)))), lw, desc.address_u);
-        const y = wrap(@intFromFloat(@floor(v * @as(f32, @floatFromInt(lh)))), lh, desc.address_v);
+        const x = wrap(cell(u * @as(f32, @floatFromInt(lw))).index, lw, desc.address_u);
+        const y = wrap(cell(v * @as(f32, @floatFromInt(lh))).index, lh, desc.address_v);
         var t: [4]f32 = undefined;
         texel(desc, 0, lw, x, y, &t);
         return compareDepth(desc.compare_op, dref, t[0]);
     }
     // PCF: the linear 2x2 footprint, but compare each tap first, then bilinear-blend the 0/1 results.
-    const sx = u * @as(f32, @floatFromInt(lw)) - 0.5;
-    const sy = v * @as(f32, @floatFromInt(lh)) - 0.5;
-    const x0f = @floor(sx);
-    const y0f = @floor(sy);
-    const fx = sx - x0f;
-    const fy = sy - y0f;
-    const x0: i64 = @intFromFloat(x0f);
-    const y0: i64 = @intFromFloat(y0f);
+    const cx = cell(u * @as(f32, @floatFromInt(lw)) - 0.5);
+    const cy = cell(v * @as(f32, @floatFromInt(lh)) - 0.5);
+    const fx = cx.frac;
+    const fy = cy.frac;
+    const x0 = cx.index;
+    const y0 = cy.index;
     const xa = wrap(x0, lw, desc.address_u);
     const xb = wrap(x0 + 1, lw, desc.address_u);
     const ya = wrap(y0, lh, desc.address_v);
@@ -225,6 +223,18 @@ pub fn sampleTexture2dArrayShadow(desc: *const TexDesc, u: f32, v: f32, layer: f
 fn levelSize(w: u32, h: u32, level: u32) [2]u32 {
     const sh: u5 = @intCast(@min(level, 31));
     return .{ @max(1, w >> sh), @max(1, h >> sh) };
+}
+
+/// A texel-space coordinate split into `@floor(s)` and the fraction `s - @floor(s)`.
+const Cell = struct { index: i64, frac: f32 };
+
+/// Split `s` into its texel cell. A NaN gives cell 0 and an infinite or out of range value gives a
+/// far cell, both with fraction 0, so the address mode then selects a defined texel.
+fn cell(s: f32) Cell {
+    if (std.math.isNan(s)) return .{ .index = 0, .frac = 0 };
+    if (s < -0x1p63 or s >= 0x1p63) return .{ .index = if (s < 0) -(1 << 62) else 1 << 62, .frac = 0 };
+    const f = @floor(s);
+    return .{ .index = @intFromFloat(f), .frac = s - f };
 }
 
 /// Wrap an integer texel coordinate per the address mode (dim = the axis length).
@@ -294,21 +304,17 @@ fn sampleLevel(desc: *const TexDesc, level: u32, filter: Filter, u: f32, v: f32,
     const lh = sz[1];
     switch (filter) {
         .nearest => {
-            const fx = @floor(u * @as(f32, @floatFromInt(lw)));
-            const fy = @floor(v * @as(f32, @floatFromInt(lh)));
-            const x = wrap(@intFromFloat(fx), lw, desc.address_u);
-            const y = wrap(@intFromFloat(fy), lh, desc.address_v);
+            const x = wrap(cell(u * @as(f32, @floatFromInt(lw))).index, lw, desc.address_u);
+            const y = wrap(cell(v * @as(f32, @floatFromInt(lh))).index, lh, desc.address_v);
             texel(desc, lvl, lw, x, y, out);
         },
         .linear => {
-            const sx = u * @as(f32, @floatFromInt(lw)) - 0.5;
-            const sy = v * @as(f32, @floatFromInt(lh)) - 0.5;
-            const x0f = @floor(sx);
-            const y0f = @floor(sy);
-            const fx = sx - x0f;
-            const fy = sy - y0f;
-            const x0: i64 = @intFromFloat(x0f);
-            const y0: i64 = @intFromFloat(y0f);
+            const cx = cell(u * @as(f32, @floatFromInt(lw)) - 0.5);
+            const cy = cell(v * @as(f32, @floatFromInt(lh)) - 0.5);
+            const fx = cx.frac;
+            const fy = cy.frac;
+            const x0 = cx.index;
+            const y0 = cy.index;
             const xa = wrap(x0, lw, desc.address_u);
             const xb = wrap(x0 + 1, lw, desc.address_u);
             const ya = wrap(y0, lh, desc.address_v);
@@ -569,10 +575,8 @@ pub fn sampleTextureGather(desc: *const TexDesc, u: f32, v: f32, comp: f32, out:
     const lw = desc.width;
     const lh = desc.height;
     // Same footprint as sampleLevel's linear branch: the 2x2 texels bracketing (u,v) - 0.5.
-    const sx = u * @as(f32, @floatFromInt(lw)) - 0.5;
-    const sy = v * @as(f32, @floatFromInt(lh)) - 0.5;
-    const x0: i64 = @intFromFloat(@floor(sx));
-    const y0: i64 = @intFromFloat(@floor(sy));
+    const x0 = cell(u * @as(f32, @floatFromInt(lw)) - 0.5).index;
+    const y0 = cell(v * @as(f32, @floatFromInt(lh)) - 0.5).index;
     const xa = wrap(x0, lw, desc.address_u); // i0
     const xb = wrap(x0 + 1, lw, desc.address_u); // i1
     const ya = wrap(y0, lh, desc.address_v); // j0
@@ -649,15 +653,14 @@ fn sampleTexture3D(desc: *const TexDesc, u: f32, v: f32, w: f32, out: *[4]f32) v
     const linear = desc.filter == .linear;
     const df: f32 = @floatFromInt(d);
     if (!linear or d == 1) {
-        const iz: i64 = @min(@max(@as(i64, @intFromFloat(@floor(w * df))), 0), @as(i64, d) - 1);
+        const iz: i64 = @min(@max(cell(w * df).index, 0), @as(i64, d) - 1);
         sampleSlice(desc, @intCast(iz), slice_bytes, u, v, linear, out);
         return;
     }
-    const sw = w * df - 0.5;
-    const z0f = @floor(sw);
-    const fz = sw - z0f;
-    const z0: i64 = @min(@max(@as(i64, @intFromFloat(z0f)), 0), @as(i64, d) - 1);
-    const z1: i64 = @min(@max(@as(i64, @intFromFloat(z0f)) + 1, 0), @as(i64, d) - 1);
+    const cz = cell(w * df - 0.5);
+    const fz = cz.frac;
+    const z0: i64 = @min(@max(cz.index, 0), @as(i64, d) - 1);
+    const z1: i64 = @min(@max(cz.index + 1, 0), @as(i64, d) - 1);
     var a: [4]f32 = undefined;
     var b: [4]f32 = undefined;
     sampleSlice(desc, @intCast(z0), slice_bytes, u, v, true, &a);
@@ -673,7 +676,7 @@ fn sampleTexture3D(desc: *const TexDesc, u: f32, v: f32, w: f32, out: *[4]f32) v
 fn sampleTexture2DArray(desc: *const TexDesc, u: f32, v: f32, layer: f32, out: *[4]f32) void {
     const d: u32 = @max(1, desc.depth);
     const slice_bytes: usize = @as(usize, desc.width) * desc.height * desc.format.bytesPerTexel();
-    const li: i64 = @min(@max(@as(i64, @intFromFloat(@floor(layer + 0.5))), 0), @as(i64, d) - 1);
+    const li: i64 = @min(@max(cell(layer + 0.5).index, 0), @as(i64, d) - 1);
     sampleSlice(desc, @intCast(li), slice_bytes, u, v, desc.filter == .linear, out);
 }
 
@@ -1122,4 +1125,43 @@ test "mirrored_repeat reflects at each boundary (GL_MIRRORED_REPEAT)" {
     try std.testing.expectApproxEqAbs(@as(f32, 10), at(&desc, 1.75, &out), 1e-3); // reflected to t0
     try std.testing.expectApproxEqAbs(@as(f32, 10), at(&desc, 2.25, &out), 1e-3); // period repeats
     try std.testing.expectApproxEqAbs(@as(f32, 10), at(&desc, -0.25, &out), 1e-3); // texel -1 reflects to t0
+}
+
+test "non-finite and huge coordinates select a defined texel" {
+    // Texel (x, y) has red 10 + 50 * (y * 2 + x).
+    const px = [_]u8{ 10, 0, 0, 255, 60, 0, 0, 255, 110, 0, 0, 255, 160, 0, 0, 255 };
+    const inf = std.math.inf(f32);
+    const nan = std.math.nan(f32);
+    const coords = [_]f32{ nan, inf, -inf, 1e10, -1e10, 3e38, -3e38 };
+    for ([_]Filter{ .nearest, .linear }) |filter| {
+        for ([_]AddressMode{ .clamp_to_edge, .repeat, .mirrored_repeat }) |mode| {
+            const desc = TexDesc{ .pixels = &px, .width = 2, .height = 2, .pitch = 8, .filter = filter, .address_u = mode, .address_v = mode };
+            for (coords) |u| {
+                var out: [4]f32 = undefined;
+                sampleTexture(&desc, u, nan, 0, &out);
+                const far_edge = mode == .clamp_to_edge and u > 0;
+                const red: f32 = if (far_edge) 60 else 10;
+                try std.testing.expectEqual(red / 255.0, out[0]);
+                try std.testing.expectEqual(@as(f32, 1), out[3]);
+            }
+        }
+    }
+
+    const shadow = TexDesc{ .pixels = &px, .width = 2, .height = 2, .pitch = 8, .filter = .linear };
+    for (coords) |u| {
+        const lit = sampleTextureShadow(&shadow, u, u, 0, 0.5);
+        try std.testing.expect(lit == 0 or lit == 1);
+        var gather: [4]f32 = undefined;
+        sampleTextureGather(&shadow, u, u, 0, &gather);
+        for (gather) |g| try std.testing.expect(std.math.isFinite(g));
+    }
+
+    for ([_]bool{ false, true }) |array| {
+        const volume = TexDesc{ .pixels = &px, .width = 1, .height = 1, .pitch = 4, .filter = .linear, .depth = 4, .is_3d = !array, .is_2darray = array };
+        for (coords) |w| {
+            var out: [4]f32 = undefined;
+            sampleTextureCube(&volume, nan, nan, w, 0, &out);
+            try std.testing.expect(std.math.isFinite(out[0]));
+        }
+    }
 }

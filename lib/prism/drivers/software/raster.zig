@@ -1322,18 +1322,23 @@ fn rasterQuad(
             const lw2: [4]f32 = .{ rw2, rw2 + e2_dx, rw2 + e2_dy, rw2 + e2_dx + e2_dy };
 
             var lane_cov: [4]bool = .{ false, false, false, false };
-            var lane_b: [4][3]f32 = @splat(.{ 0, 0, 0 });
+            // Helper lanes keep the barycentrics of their own pixel center (outside the triangle
+            // they extrapolate the plane), so the shader gets finite inputs that change linearly
+            // across the quad.
+            var lane_b: [4][3]f32 = undefined;
             var lane_z: [4]f32 = .{ 0, 0, 0, 0 };
             var any = false;
+            var first: usize = 0;
             inline for (0..4) |l| {
                 const lx_i = @as(i64, qx) + (l & 1);
                 const ly_i = @as(i64, qy) + (l >> 1);
+                const b0 = lw0[l] * inv_area;
+                const b1 = lw1[l] * inv_area;
+                const b2 = lw2[l] * inv_area;
+                lane_b[l] = .{ b0, b1, b2 };
                 if (lx_i <= @as(i64, maxx) and ly_i <= @as(i64, maxy) and lx_i < @as(i64, width) and ly_i < @as(i64, height) and
                     lw0[l] >= 0 and lw1[l] >= 0 and lw2[l] >= 0)
                 {
-                    const b0 = lw0[l] * inv_area;
-                    const b1 = lw1[l] * inv_area;
-                    const b2 = lw2[l] * inv_area;
                     var pass = true;
                     if (has_depth) {
                         const z = std.math.clamp(b0 * dz[0] + b1 * dz[1] + b2 * dz[2], 0.0, 1.0);
@@ -1344,12 +1349,21 @@ fn rasterQuad(
                     }
                     if (pass) {
                         lane_cov[l] = true;
-                        lane_b[l] = .{ b0, b1, b2 };
+                        if (!any) first = l;
                         any = true;
                     }
                 }
             }
             if (!any) continue;
+            // Near the w = 0 horizon the extrapolated 1/w of a helper lane can be close to zero or
+            // negative, and its varyings then become very large. Such a lane copies a covered lane.
+            const rw_first = lane_b[first][0] * iw[0] + lane_b[first][1] * iw[1] + lane_b[first][2] * iw[2];
+            inline for (0..4) |l| {
+                if (!lane_cov[l]) {
+                    const rw = lane_b[l][0] * iw[0] + lane_b[l][1] * iw[1] + lane_b[l][2] * iw[2];
+                    if (!(rw >= 0.5 * rw_first) or !std.math.isFinite(rw)) lane_b[l] = lane_b[first];
+                }
+            }
 
             // Pack the quad's per-input varyings: input j -> <4 x f32> of the 4 lanes'
             // barycentric-interpolated value.
@@ -1640,6 +1654,56 @@ test "quad SIMD rasterization matches the scalar per-fragment path over a whole 
     try std.testing.expect(covered_count > 200);
     // Within 1 LSB everywhere (float-reorder tolerance, documented).
     try std.testing.expect(max_diff <= 1);
+}
+
+test "quad helper lanes get finite varyings on the triangle plane" {
+    // The two varyings are the pixel center (x, y), so each lane must see its own center, also
+    // when the lane is outside the triangle.
+    const Probe = struct {
+        var lanes: usize = 0;
+        var bad: usize = 0;
+        var max_err: f32 = 0;
+        var check_plane = true;
+        fn f(vx: spirv_jit.Quad, vy: spirv_jit.Quad, out: [*]f32) callconv(.c) void {
+            const qx: [4]f32 = vx;
+            const qy: [4]f32 = vy;
+            for (0..4) |l| {
+                lanes += 1;
+                if (!std.math.isFinite(qx[l]) or !std.math.isFinite(qy[l])) bad += 1;
+                for (0..4) |c| out[c * 4 + l] = 1;
+            }
+            if (!check_plane) return;
+            const ex: [4]f32 = .{ qx[0], qx[0] + 1, qx[0], qx[0] + 1 };
+            const ey: [4]f32 = .{ qy[0], qy[0], qy[0] + 1, qy[0] + 1 };
+            for (0..4) |l| max_err = @max(max_err, @abs(qx[l] - ex[l]), @abs(qy[l] - ey[l]));
+        }
+    };
+
+    var prog = pipeline.ShaderProgram{ .vs = undefined, .fs = undefined, .vs_inputs = 0, .fs_inputs = 2, .vs_buffers = 0, .fs_buffers = 0 };
+    prog.fs_input_slots[0] = 0;
+    prog.fs_input_slots[1] = 1;
+    prog.fs_quad_entry = @ptrCast(&Probe.f);
+
+    const W: u32 = 16;
+    const H: u32 = 16;
+    const screen: [3][2]f32 = .{ .{ 0.3, 0.7 }, .{ 15.2, 2.1 }, .{ 4.6, 14.9 } };
+    var vouts: [3][GfxOut.vertex_len]f32 = @splat(@as([GfxOut.vertex_len]f32, @splat(0)));
+    for (0..3) |v| {
+        vouts[v][GfxOut.varying_base + 0] = screen[v][0];
+        vouts[v][GfxOut.varying_base + 1] = screen[v][1];
+    }
+    var px: [W * H * 4]u8 = @splat(0);
+    rasterShadedFmt(&px, W, H, .rgba8_unorm, 1, screen, &vouts, &prog, null, null, null, &.{}, .{}, null, &.{}, .{});
+    try std.testing.expect(Probe.lanes > 0);
+    try std.testing.expectEqual(@as(usize, 0), Probe.bad);
+    try std.testing.expect(Probe.max_err < 1e-3);
+
+    // A strong perspective ratio between the vertices.
+    Probe.check_plane = false;
+    Probe.lanes = 0;
+    rasterShadedFmt(&px, W, H, .rgba8_unorm, 1, screen, &vouts, &prog, null, null, null, &.{}, .{}, null, &.{}, .{ .inv_w = .{ 1e-3, 1, 1e3 } });
+    try std.testing.expect(Probe.lanes > 0);
+    try std.testing.expectEqual(@as(usize, 0), Probe.bad);
 }
 
 test "applyBlend computes SRC_ALPHA/ONE_MINUS_SRC_ALPHA over a destination (the blend oracle)" {
