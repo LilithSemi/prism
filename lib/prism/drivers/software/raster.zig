@@ -1522,6 +1522,7 @@ test "clearFmt fills an MSAA color buffer (all samples) for a float format" {
 }
 
 test "quad SIMD rasterization matches the scalar per-fragment path over a whole triangle" {
+    if (!spirv_jit.hostHasVector()) return error.SkipZigTest;
     // The definitive raster-integration correctness gate: render the same triangle with
     // the same fragment shader through both the scalar per-fragment path (the golden
     // reference) and the 4-wide quad SIMD path, then compare every pixel. The quad path

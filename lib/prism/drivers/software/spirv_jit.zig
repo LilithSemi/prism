@@ -20,7 +20,7 @@ const native = target.native;
 
 /// A riscv64 host without the V extension cannot run wide shader code, so Vulcan rejects it and
 /// the caller falls back to the scalar path. Other hosts ignore the option.
-fn hostHasVector() bool {
+pub fn hostHasVector() bool {
     return switch (builtin.cpu.arch) {
         .riscv64 => std.Target.riscv.featureSetHas(builtin.cpu.features, .v),
         else => true,
@@ -1281,6 +1281,7 @@ fn assertQuadMatchesScalar(gpa: std.mem.Allocator, fs_code: []const u8, nin: usi
 }
 
 fn assertQuadMatchesScalarCfg(gpa: std.mem.Allocator, fs_code: []const u8, nin: usize, inputs4: [4][]const f32, cfg: BindCfg, tol: f32) !void {
+    if (!hostHasVector()) return error.SkipZigTest;
     const empty_tex: sampler.TexDesc = .{ .pixels = undefined, .width = 0, .height = 0, .pitch = 0 };
 
     // Scalar reference: JIT the scalar-rewritten FS, run it per fragment.
@@ -1602,6 +1603,7 @@ test "spirv graphics quad HEAVY: a pow() FS (math_fn gather) - 4-wide SIMD match
 }
 
 test "spirv graphics quad REPRO: glmark2 phong (normalize+dot+max+pow) - sweep Normal for SIMD divergence" {
+    if (!hostHasVector()) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const glsl = @import("../../glsl.zig");
 
@@ -1762,7 +1764,7 @@ test "CPU texture LOD preserves fractional implicit requests and explicit zero t
             try std.testing.expectApproxEqAbs(expected, actual, 1e-6);
         // Large quad-coordinate deltas must not override the rasterizer's
         // fractional implicit LOD or an explicitly requested base level.
-        try assertQuadMatchesScalarCfg(gpa, code, 2, .{
+        if (hostHasVector()) try assertQuadMatchesScalarCfg(gpa, code, 2, .{
             &.{ 0, 0 }, &.{ 20, 0 }, &.{ 0, 20 }, &.{ 20, 20 },
         }, .{ .tex = &tex }, 0);
     }
