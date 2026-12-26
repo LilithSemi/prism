@@ -9,6 +9,7 @@ const sampler = @import("sampler.zig");
 const ir = @import("vulcan-ir");
 const gpu = @import("vulcan-gpu");
 const front = @import("../../spirv.zig");
+const builtin = @import("builtin");
 
 /// Parse a CPU shader using Prism's host sampler descriptor and LOD ABI.
 pub const parseSpirv = @import("spirv_sampling.zig").parse;
@@ -17,11 +18,20 @@ pub const parseSpirv = @import("spirv_sampling.zig").parse;
 /// aarch64/x86_64/x86/riscv64 codegen by `builtin.cpu.arch` at comptime.
 const native = target.native;
 
+/// A riscv64 host without the V extension cannot run wide shader code, so Vulcan rejects it and
+/// the caller falls back to the scalar path. Other hosts ignore the option.
+fn hostHasVector() bool {
+    return switch (builtin.cpu.arch) {
+        .riscv64 => std.Target.riscv.featureSetHas(builtin.cpu.features, .v),
+        else => true,
+    };
+}
+
 /// JIT a parsed Vulcan IR function and return a live callable `native.JittedModule`.
 /// The function is exposed under `name` so the caller can look it up.
 /// The caller owns the result and must `deinit()` it.
 pub fn jitFunction(gpa: std.mem.Allocator, func: *const front.Function, name: []const u8) !native.JittedModule {
-    return native.jitModule(gpa, &.{.{ .name = name, .func = func }});
+    return native.jitModuleOptions(gpa, &.{.{ .name = name, .func = func }}, .{ .rvv = hostHasVector() });
 }
 
 // Graphics (vertex / fragment) SPIR-V JIT.

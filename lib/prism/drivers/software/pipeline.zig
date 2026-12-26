@@ -1,4 +1,5 @@
 const std = @import("std");
+const log = std.log.scoped(.prism_jit);
 
 /// When set, the software pipeline skips building the 4-wide SIMD quad FS, forcing the scalar
 /// fragment path. The EGL layer wires this to PRISM_NOQUAD as a diagnostic toggle (compare the
@@ -150,28 +151,28 @@ pub const Pipeline = struct {
         const vs_code = self.vertex.compute_spirv orelse return;
         const fs_code = self.fragment.compute_spirv orelse return;
 
-        var vfunc = spirv_jit.parseSpirv(gpa, vs_code) catch return;
+        var vfunc = spirv_jit.parseSpirv(gpa, vs_code) catch |err| return jitFailed("vertex parse", err);
         defer vfunc.deinit();
-        const vinfo = spirv_jit.rewriteGraphics(&vfunc) catch return;
+        const vinfo = spirv_jit.rewriteGraphics(&vfunc) catch |err| return jitFailed("vertex rewrite", err);
         if (vinfo.stage != .vertex) return;
-        var vcompiled = spirv_jit.jitFunction(gpa, &vfunc, "main") catch return;
+        var vcompiled = spirv_jit.jitFunction(gpa, &vfunc, "main") catch |err| return jitFailed("vertex jit", err);
 
-        var ffunc = spirv_jit.parseSpirv(gpa, fs_code) catch {
+        var ffunc = spirv_jit.parseSpirv(gpa, fs_code) catch |err| {
             vcompiled.deinit();
-            return;
+            return jitFailed("fragment parse", err);
         };
         defer ffunc.deinit();
-        const finfo = spirv_jit.rewriteGraphics(&ffunc) catch {
+        const finfo = spirv_jit.rewriteGraphics(&ffunc) catch |err| {
             vcompiled.deinit();
-            return;
+            return jitFailed("fragment rewrite", err);
         };
         if (finfo.stage != .fragment) {
             vcompiled.deinit();
             return;
         }
-        const fcompiled = spirv_jit.jitFunction(gpa, &ffunc, "main") catch {
+        const fcompiled = spirv_jit.jitFunction(gpa, &ffunc, "main") catch |err| {
             vcompiled.deinit();
-            return;
+            return jitFailed("fragment jit", err);
         };
 
         self.program = .{
@@ -214,13 +215,20 @@ pub const Pipeline = struct {
         defer qfunc.deinit();
         const qinfo = spirv_jit.rewriteGraphicsQuad(&qfunc) catch return;
         if (qinfo.input_count > quad_register_inputs) return;
-        var qcompiled = spirv_jit.jitFunction(gpa, &qfunc, "main") catch return;
+        var qcompiled = spirv_jit.jitFunction(gpa, &qfunc, "main") catch |err| {
+            log.debug("quad fragment jit failed, the scalar path stays: {s}", .{@errorName(err)});
+            return;
+        };
         const qentry = spirv_jit.mainEntry(&qcompiled) orelse {
             qcompiled.deinit();
             return;
         };
         prog.fs_quad = qcompiled;
         prog.fs_quad_entry = qentry;
+    }
+
+    fn jitFailed(stage: []const u8, err: anyerror) void {
+        log.warn("pipeline falls back to the declarative path, {s} failed: {s}", .{ stage, @errorName(err) });
     }
 
     pub fn deinit(self: *Pipeline) void {
