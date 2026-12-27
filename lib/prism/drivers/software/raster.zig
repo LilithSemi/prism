@@ -680,6 +680,32 @@ fn triangleTexLod(vouts: *const [3][GfxOut.vertex_len]f32, p0: [2]f32, p1: [2]f3
     return .{ .lod = lod, .grad_uv = .{ dudx, dvdx, dudy, dvdy } };
 }
 
+/// Tests set this to interpolate every input, as the raster loop did before.
+var test_interpolate_all = false;
+
+/// The vertex slot that FS input `k` reads.
+inline fn fsInputSlot(prog: *const pipeline.ShaderProgram, k: usize) usize {
+    const rel = if (k < prog.fs_input_slots.len) prog.fs_input_slots[k] else @as(u32, @intCast(k));
+    return GfxOut.varying_base + @min(@as(usize, rel), GfxOut.max_varying_locations * 4 - 1);
+}
+
+/// Bit k is set when FS input k has the same f32 bits at all three vertices. Such an
+/// input takes the vertex value and is not interpolated.
+fn constantInputs(vouts: *const [3][GfxOut.vertex_len]f32, prog: *const pipeline.ShaderProgram, nvar: usize) u32 {
+    if (@import("builtin").is_test and test_interpolate_all) return 0;
+    comptime std.debug.assert(spirv_jit.MAX_FS_INPUTS <= 32);
+    std.debug.assert(nvar <= spirv_jit.MAX_FS_INPUTS);
+    var mask: u32 = 0;
+    for (0..nvar) |k| {
+        const vi = fsInputSlot(prog, k);
+        const a: u32 = @bitCast(vouts[0][vi]);
+        const b: u32 = @bitCast(vouts[1][vi]);
+        const c: u32 = @bitCast(vouts[2][vi]);
+        if (a == b and a == c) mask |= @as(u32, 1) << @intCast(k);
+    }
+    return mask;
+}
+
 /// Rasterize a triangle through a real JITed fragment shader. `screen` holds each
 /// vertex's screen-space x,y. `vouts` holds each vertex's VS output buffer
 /// (position(4) + varyings). For every covered fragment we barycentric-interpolate
@@ -995,8 +1021,7 @@ pub fn rasterShadedFmt(
         {
             var k: usize = 0;
             while (k < nvar) : (k += 1) {
-                const rel = if (k < prog.fs_input_slots.len) prog.fs_input_slots[k] else @as(u32, @intCast(k));
-                const vi = GfxOut.varying_base + @min(@as(usize, rel), GfxOut.max_varying_locations * 4 - 1);
+                const vi = fsInputSlot(prog, k);
                 vy0[k] = vouts[0][vi] * iw[0];
                 vy1[k] = vouts[1][vi] * iw[1];
                 vy2[k] = vouts[2][vi] * iw[2];
@@ -1006,7 +1031,20 @@ pub fn rasterShadedFmt(
 
         // Per-triangle fragment state. The shader reads only fs_in[0..nvar), and the
         // rasterizer reads color[0..4] plus the MRT and depth slots when they are in use.
+        // Constant inputs are written here once, and the pixel loop interpolates the
+        // inputs in `lin_inputs` only.
         var fs_in: [spirv_jit.GfxOut.vertex_len]f32 = @splat(0);
+        const const_mask = constantInputs(vouts, prog, nvar);
+        var lin_inputs: [spirv_jit.MAX_FS_INPUTS]u8 = undefined;
+        var lin_len: usize = 0;
+        for (0..nvar) |k| {
+            if (const_mask & (@as(u32, 1) << @intCast(k)) != 0) {
+                fs_in[k] = vouts[0][fsInputSlot(prog, k)];
+            } else {
+                lin_inputs[lin_len] = @intCast(k);
+                lin_len += 1;
+            }
+        }
         var color: [spirv_jit.GfxOut.fragment_len]f32 = @splat(0);
         const reset_all_outputs = extra_targets.len > 0 or prog.fs_writes_frag_depth;
         const fs_call = spirv_jit.gfxCall(prog.fs_inputs, fs_total_bufs);
@@ -1084,25 +1122,28 @@ pub fn rasterShadedFmt(
 
                 // Interpolate the FS varyings, perspective correct. The FS reads exactly
                 // `prog.fs_inputs` scalars and nvar == fs_inputs here, so every read slot
-                // [0..nvar) is filled.
-                const bb0: F32x4 = @splat(b0);
-                const bb1: F32x4 = @splat(b1);
-                const bb2: F32x4 = @splat(b2);
+                // [0..nvar) is filled. Slots past nvar stay zero from the init above.
                 const rpw = 1.0 / (b0 * iw[0] + b1 * iw[1] + b2 * iw[2]);
-                const rpw4: F32x4 = @splat(rpw);
-                var k: usize = 0;
-                while (k + 4 <= nvar) : (k += 4) {
-                    const c0: F32x4 = vy0[k..][0..4].*;
-                    const c1: F32x4 = vy1[k..][0..4].*;
-                    const c2: F32x4 = vy2[k..][0..4].*;
-                    fs_in[k..][0..4].* = (bb0 * c0 + bb1 * c1 + bb2 * c2) * rpw4;
+                if (const_mask == 0) {
+                    const bb0: F32x4 = @splat(b0);
+                    const bb1: F32x4 = @splat(b1);
+                    const bb2: F32x4 = @splat(b2);
+                    const rpw4: F32x4 = @splat(rpw);
+                    var k: usize = 0;
+                    while (k + 4 <= nvar) : (k += 4) {
+                        const c0: F32x4 = vy0[k..][0..4].*;
+                        const c1: F32x4 = vy1[k..][0..4].*;
+                        const c2: F32x4 = vy2[k..][0..4].*;
+                        fs_in[k..][0..4].* = (bb0 * c0 + bb1 * c1 + bb2 * c2) * rpw4;
+                    }
+                    while (k < nvar) : (k += 1) {
+                        fs_in[k] = (b0 * vy0[k] + b1 * vy1[k] + b2 * vy2[k]) * rpw;
+                    }
+                } else {
+                    for (lin_inputs[0..lin_len]) |k| {
+                        fs_in[k] = (b0 * vy0[k] + b1 * vy1[k] + b2 * vy2[k]) * rpw;
+                    }
                 }
-                while (k < nvar) : (k += 1) {
-                    fs_in[k] = (b0 * vy0[k] + b1 * vy1[k] + b2 * vy2[k]) * rpw;
-                }
-                // Defensive: if the FS somehow reads beyond nvar (fs_inputs > nvar, only
-                // possible if a future cap changes), zero the tail so it never reads garbage.
-                while (k < prog.fs_inputs and k < fs_in.len) : (k += 1) fs_in[k] = 0;
                 if (has_frag_builtin) fillFragBuiltins(&fs_in, prog.fs_input_slots[0..], nvar, @floatFromInt(x), @floatFromInt(y), pass_z, if (sign > 0) 1.0 else 0.0);
 
                 if (reset_all_outputs) color = @splat(0) else color[0..4].* = .{ 0, 0, 0, 0 };
@@ -1157,6 +1198,7 @@ pub fn rasterShadedFmt(
         return;
     }
 
+    const const_mask = constantInputs(vouts, prog, nvar);
     var y: u32 = miny;
     while (y <= maxy) : (y += 1) {
         var x: u32 = minx;
@@ -1249,9 +1291,11 @@ pub fn rasterShadedFmt(
             const rpw = 1.0 / (cb0 * iw[0] + cb1 * iw[1] + cb2 * iw[2]);
             var k: usize = 0;
             while (k < nvar) : (k += 1) {
-                const rel = if (k < prog.fs_input_slots.len) prog.fs_input_slots[k] else @as(u32, @intCast(k));
-                const vi = GfxOut.varying_base + @min(@as(usize, rel), GfxOut.max_varying_locations * 4 - 1);
-                fs_in[k] = (cb0 * vouts[0][vi] * iw[0] + cb1 * vouts[1][vi] * iw[1] + cb2 * vouts[2][vi] * iw[2]) * rpw;
+                const vi = fsInputSlot(prog, k);
+                fs_in[k] = if (const_mask & (@as(u32, 1) << @intCast(k)) != 0)
+                    vouts[0][vi]
+                else
+                    (cb0 * vouts[0][vi] * iw[0] + cb1 * vouts[1][vi] * iw[1] + cb2 * vouts[2][vi] * iw[2]) * rpw;
             }
             if (has_frag_builtin) {
                 var fbz: f32 = 0;
@@ -1381,12 +1425,17 @@ fn rasterQuad(
     {
         var k: usize = 0;
         while (k < nvar) : (k += 1) {
-            const rel = if (k < prog.fs_input_slots.len) prog.fs_input_slots[k] else @as(u32, @intCast(k));
-            const vi = GfxOut.varying_base + @min(@as(usize, rel), GfxOut.max_varying_locations * 4 - 1);
+            const vi = fsInputSlot(prog, k);
             vy0[k] = vouts[0][vi] * iw[0];
             vy1[k] = vouts[1][vi] * iw[1];
             vy2[k] = vouts[2][vi] * iw[2];
         }
+    }
+    // Constant inputs are the same in every quad, so they are written once here.
+    const const_mask = constantInputs(vouts, prog, nvar);
+    var quad_in: [spirv_jit.MAX_FS_INPUTS]spirv_jit.Quad = undefined;
+    for (0..nvar) |k| {
+        if (const_mask & (@as(u32, 1) << @intCast(k)) != 0) quad_in[k] = @splat(vouts[0][fsInputSlot(prog, k)]);
     }
     const dz = if (depth != null) [3]f32{ vouts_screen_z(depth, 0), vouts_screen_z(depth, 1), vouts_screen_z(depth, 2) } else [3]f32{ 0, 0, 0 };
 
@@ -1471,13 +1520,13 @@ fn rasterQuad(
 
             // Pack the quad's per-input varyings: input j -> <4 x f32> of the 4 lanes'
             // barycentric-interpolated value.
-            var quad_in: [spirv_jit.MAX_FS_INPUTS]spirv_jit.Quad = undefined;
             const q0: spirv_jit.Quad = .{ lane_b[0][0], lane_b[1][0], lane_b[2][0], lane_b[3][0] };
             const q1: spirv_jit.Quad = .{ lane_b[0][1], lane_b[1][1], lane_b[2][1], lane_b[3][1] };
             const q2: spirv_jit.Quad = .{ lane_b[0][2], lane_b[1][2], lane_b[2][2], lane_b[3][2] };
             const rpwq: spirv_jit.Quad = @as(spirv_jit.Quad, @splat(1.0)) / (q0 * @as(spirv_jit.Quad, @splat(iw[0])) + q1 * @as(spirv_jit.Quad, @splat(iw[1])) + q2 * @as(spirv_jit.Quad, @splat(iw[2])));
             var k: usize = 0;
             while (k < prog.fs_inputs and k < quad_in.len) : (k += 1) {
+                if (const_mask & (@as(u32, 1) << @intCast(k)) != 0) continue;
                 const c0: spirv_jit.Quad = @splat(vy0[k]);
                 const c1: spirv_jit.Quad = @splat(vy1[k]);
                 const c2: spirv_jit.Quad = @splat(vy2[k]);
@@ -1833,6 +1882,177 @@ test "quad helper lanes get finite varyings on the triangle plane" {
     rasterShadedFmt(&px, W, H, .rgba8_unorm, 1, screen, &vouts, &prog, null, null, null, &.{}, .{}, null, &.{}, .{ .inv_w = .{ 1e-3, 1, 1e3 } });
     try std.testing.expect(Probe.lanes > 0);
     try std.testing.expectEqual(@as(usize, 0), Probe.bad);
+}
+
+/// A scalar FS stand-in for the constant input tests. It records the inputs of each call
+/// and writes a rounded rect color: inputs are local x, y, half size x, y, radius, rgba.
+const ConstProbe = struct {
+    const n = 9;
+    var rec: [4096][n]f32 = undefined;
+    var calls: usize = 0;
+
+    fn f(lx: f32, ly: f32, hx: f32, hy: f32, r: f32, cr: f32, cg: f32, cb: f32, ca: f32, out: [*]f32) callconv(.c) void {
+        if (calls < rec.len) rec[calls] = .{ lx, ly, hx, hy, r, cr, cg, cb, ca };
+        calls += 1;
+        const qx = @max(@abs(lx) - hx + r, 0);
+        const qy = @max(@abs(ly) - hy + r, 0);
+        const cov = std.math.clamp(0.5 - (@sqrt(qx * qx + qy * qy) - r), 0, 1);
+        out[0] = cr * ca * cov;
+        out[1] = cg * ca * cov;
+        out[2] = cb * ca * cov;
+        out[3] = ca * cov;
+    }
+
+    fn program() pipeline.ShaderProgram {
+        var prog = pipeline.ShaderProgram{ .vs = undefined, .fs = undefined, .vs_inputs = 0, .fs_inputs = n, .vs_buffers = 0, .fs_buffers = 0 };
+        for (0..n) |k| prog.fs_input_slots[k] = @intCast(k);
+        prog.fs_entry = @ptrCast(&f);
+        prog.fs_quad_entry = null;
+        return prog;
+    }
+};
+
+test "constant FS inputs take the vertex value and the others interpolate as before" {
+    const W: u32 = 40;
+    const H: u32 = 30;
+    var prog = ConstProbe.program();
+    const screen: [3][2]f32 = .{ .{ 1.3, 0.6 }, .{ 38.9, 3.2 }, .{ 7.1, 29.4 } };
+    var vouts: [3][GfxOut.vertex_len]f32 = @splat(@as([GfxOut.vertex_len]f32, @splat(0)));
+    const consts = [_]f32{ 17.5, 12.25, 6.0, 0.37, 0.81, 0.13, 0.9 };
+    for (0..3) |v| {
+        vouts[v][GfxOut.varying_base + 0] = screen[v][0] - 20;
+        vouts[v][GfxOut.varying_base + 1] = screen[v][1] - 15;
+        for (consts, 2..) |c, k| vouts[v][GfxOut.varying_base + k] = c;
+    }
+    // Local y is the same at two vertices only, so it interpolates.
+    vouts[2][GfxOut.varying_base + 1] = vouts[0][GfxOut.varying_base + 1];
+
+    var old_rec: [ConstProbe.rec.len][ConstProbe.n]f32 = undefined;
+    for ([_][3]f32{ .{ 1, 1, 1 }, .{ 1, 0.5, 2 } }) |inv_w| {
+        for ([_]u8{ 1, 4 }) |samples| {
+            var px_old: [W * H * 4 * 4]u8 = @splat(0);
+            var px_new: [W * H * 4 * 4]u8 = @splat(0);
+            const cov: CoverageState = .{ .inv_w = inv_w };
+
+            test_interpolate_all = true;
+            ConstProbe.calls = 0;
+            rasterShadedFmt(px_old[0 .. W * H * 4 * samples], W, H, .rgba8_unorm, samples, screen, &vouts, &prog, null, null, null, &.{}, .{}, null, &.{}, cov);
+            test_interpolate_all = false;
+            const old_calls = ConstProbe.calls;
+            @memcpy(old_rec[0..old_calls], ConstProbe.rec[0..old_calls]);
+
+            ConstProbe.calls = 0;
+            rasterShadedFmt(px_new[0 .. W * H * 4 * samples], W, H, .rgba8_unorm, samples, screen, &vouts, &prog, null, null, null, &.{}, .{}, null, &.{}, cov);
+            try std.testing.expectEqual(old_calls, ConstProbe.calls);
+            try std.testing.expect(old_calls > 200 and old_calls <= ConstProbe.rec.len);
+
+            for (ConstProbe.rec[0..old_calls], old_rec[0..old_calls]) |new, old| {
+                try std.testing.expectEqual(@as(u32, @bitCast(old[0])), @as(u32, @bitCast(new[0])));
+                try std.testing.expectEqual(@as(u32, @bitCast(old[1])), @as(u32, @bitCast(new[1])));
+                for (consts, new[2..]) |c, got| try std.testing.expectEqual(@as(u32, @bitCast(c)), @as(u32, @bitCast(got)));
+            }
+            for (px_old, px_new) |o, nw| try std.testing.expect(@abs(@as(i32, o) - @as(i32, nw)) <= 1);
+        }
+    }
+}
+
+test "constantInputs compares the f32 bits of the three vertices" {
+    var prog = pipeline.ShaderProgram{ .vs = undefined, .fs = undefined, .vs_inputs = 0, .fs_inputs = 6, .vs_buffers = 0, .fs_buffers = 0 };
+    for (0..6) |k| prog.fs_input_slots[k] = @intCast(k);
+    const nan_a: f32 = @bitCast(@as(u32, 0x7fc00001));
+    const nan_b: f32 = @bitCast(@as(u32, 0x7fc00002));
+    const cols = [6][3]f32{
+        .{ 0.0, -0.0, 0.0 },
+        .{ -0.0, -0.0, -0.0 },
+        .{ nan_a, nan_a, nan_a },
+        .{ nan_a, nan_b, nan_a },
+        .{ 1.0, 1.0, std.math.nextAfter(f32, 1.0, 2.0) },
+        .{ 0.5, 0.5, 0.5 },
+    };
+    var vouts: [3][GfxOut.vertex_len]f32 = @splat(@as([GfxOut.vertex_len]f32, @splat(0)));
+    for (cols, 0..) |col, k| {
+        for (0..3) |v| vouts[v][GfxOut.varying_base + k] = col[v];
+    }
+    try std.testing.expectEqual(@as(u32, 0b100110), constantInputs(&vouts, &prog, 6));
+    try std.testing.expectEqual(@as(u32, 0b000110), constantInputs(&vouts, &prog, 3));
+}
+
+test "signed zero and NaN constant inputs reach the shader with their bits" {
+    var prog = ConstProbe.program();
+    const W: u32 = 8;
+    const H: u32 = 8;
+    const screen: [3][2]f32 = .{ .{ 0.2, 0.1 }, .{ 7.9, 0.4 }, .{ 0.3, 7.8 } };
+    const nan: f32 = @bitCast(@as(u32, 0x7fc0beef));
+    var vouts: [3][GfxOut.vertex_len]f32 = @splat(@as([GfxOut.vertex_len]f32, @splat(0)));
+    for (0..3) |v| {
+        vouts[v][GfxOut.varying_base + 0] = screen[v][0];
+        vouts[v][GfxOut.varying_base + 1] = -0.0;
+        vouts[v][GfxOut.varying_base + 2] = nan;
+        vouts[v][GfxOut.varying_base + 3] = if (v == 1) -0.0 else 0.0;
+    }
+    var px: [W * H * 4]u8 = @splat(0);
+    var old_rec: [64][ConstProbe.n]f32 = undefined;
+    test_interpolate_all = true;
+    ConstProbe.calls = 0;
+    rasterShadedFmt(&px, W, H, .rgba8_unorm, 1, screen, &vouts, &prog, null, null, null, &.{}, .{}, null, &.{}, .{ .inv_w = .{ 1, 0.5, 2 } });
+    test_interpolate_all = false;
+    const old_calls = ConstProbe.calls;
+    try std.testing.expect(old_calls > 0 and old_calls <= old_rec.len);
+    @memcpy(old_rec[0..old_calls], ConstProbe.rec[0..old_calls]);
+
+    ConstProbe.calls = 0;
+    rasterShadedFmt(&px, W, H, .rgba8_unorm, 1, screen, &vouts, &prog, null, null, null, &.{}, .{}, null, &.{}, .{ .inv_w = .{ 1, 0.5, 2 } });
+    try std.testing.expectEqual(old_calls, ConstProbe.calls);
+    for (ConstProbe.rec[0..old_calls], old_rec[0..old_calls]) |new, old| {
+        try std.testing.expectEqual(@as(u32, 0x80000000), @as(u32, @bitCast(new[1])));
+        try std.testing.expectEqual(@as(u32, 0x7fc0beef), @as(u32, @bitCast(new[2])));
+        // Mixed zero signs are not constant, so the slot interpolates as before.
+        try std.testing.expectEqual(@as(u32, @bitCast(old[3])), @as(u32, @bitCast(new[3])));
+    }
+}
+
+test "quad path splats constant inputs and interpolates the others as before" {
+    const Probe = struct {
+        var rec: [512][3]spirv_jit.Quad = undefined;
+        var calls: usize = 0;
+        fn f(a: spirv_jit.Quad, b: spirv_jit.Quad, c: spirv_jit.Quad, out: [*]f32) callconv(.c) void {
+            if (calls < rec.len) rec[calls] = .{ a, b, c };
+            calls += 1;
+            for (0..16) |i| out[i] = 1;
+        }
+    };
+    var prog = pipeline.ShaderProgram{ .vs = undefined, .fs = undefined, .vs_inputs = 0, .fs_inputs = 3, .vs_buffers = 0, .fs_buffers = 0 };
+    for (0..3) |k| prog.fs_input_slots[k] = @intCast(k);
+    prog.fs_quad_entry = @ptrCast(&Probe.f);
+
+    const W: u32 = 24;
+    const H: u32 = 24;
+    const screen: [3][2]f32 = .{ .{ 0.7, 1.1 }, .{ 23.2, 2.9 }, .{ 5.4, 22.6 } };
+    var vouts: [3][GfxOut.vertex_len]f32 = @splat(@as([GfxOut.vertex_len]f32, @splat(0)));
+    for (0..3) |v| {
+        vouts[v][GfxOut.varying_base + 0] = screen[v][0];
+        vouts[v][GfxOut.varying_base + 1] = 0.37;
+        vouts[v][GfxOut.varying_base + 2] = screen[v][1];
+    }
+    var px: [W * H * 4]u8 = @splat(0);
+    var old_rec: [Probe.rec.len][3]spirv_jit.Quad = undefined;
+    test_interpolate_all = true;
+    Probe.calls = 0;
+    rasterShadedFmt(&px, W, H, .rgba8_unorm, 1, screen, &vouts, &prog, null, null, null, &.{}, .{}, null, &.{}, .{ .inv_w = .{ 1, 0.5, 2 } });
+    test_interpolate_all = false;
+    const old_calls = Probe.calls;
+    try std.testing.expect(old_calls > 0 and old_calls <= old_rec.len);
+    @memcpy(old_rec[0..old_calls], Probe.rec[0..old_calls]);
+
+    Probe.calls = 0;
+    rasterShadedFmt(&px, W, H, .rgba8_unorm, 1, screen, &vouts, &prog, null, null, null, &.{}, .{}, null, &.{}, .{ .inv_w = .{ 1, 0.5, 2 } });
+    try std.testing.expectEqual(old_calls, Probe.calls);
+    const U4 = @Vector(4, u32);
+    for (Probe.rec[0..old_calls], old_rec[0..old_calls]) |new, old| {
+        try std.testing.expectEqual(@as(U4, @bitCast(old[0])), @as(U4, @bitCast(new[0])));
+        try std.testing.expectEqual(@as(U4, @splat(@bitCast(@as(f32, 0.37)))), @as(U4, @bitCast(new[1])));
+        try std.testing.expectEqual(@as(U4, @bitCast(old[2])), @as(U4, @bitCast(new[2])));
+    }
 }
 
 test "applyBlend computes SRC_ALPHA/ONE_MINUS_SRC_ALPHA over a destination (the blend oracle)" {
