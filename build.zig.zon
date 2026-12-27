@@ -21,8 +21,8 @@
             .hash = "asahi-0.1.0-pewgrkU9BQDAWLlCdh3xp616UHNuyq5b7u6ykk66YGCo",
         },
         .vulcan = .{
-            .url = "git+https://git.lilithsemi.com/LilithSemi/vulcan#a323d8f8e4cc340168eea44ce7c6c271f0b66233",
-            .hash = "vulcan-0.0.0-d6EfZAX95gBC7B1QPcGaTzM2_3W4Dm2r4yM17qRmqMty",
+            .url = "git+https://git.lilithsemi.com/LilithSemi/vulcan#aa4af9c14b515375b379d693790e0179783a9f9a",
+            .hash = "vulcan-0.0.0-d6EfZKE35wAlZ_YMFUjCS8gKMjE8gxTOM81kldU6q9RG",
         },
         .drm = .{
             .url = "git+https://git.lilithsemi.com/LilithSemi/drm.zig#34d2cf5b757f72dae74c0774e71638f2a3e7ce56",
