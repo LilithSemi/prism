@@ -24,8 +24,24 @@ inline fn packRgba(c: F32x4) u32 {
     const hi: F32x4 = @splat(1.0);
     const scale: F32x4 = @splat(255.0);
     const clamped = @min(@max(c, lo), hi) * scale;
-    const rounded: @Vector(4, u8) = @intFromFloat(@round(clamped));
-    return @bitCast(rounded);
+    if (comptime has_f32x4) {
+        const rounded: @Vector(4, u8) = @intFromFloat(@round(clamped));
+        return @bitCast(rounded);
+    }
+    const b: [4]u8 = .{ roundUnorm8(clamped[0]), roundUnorm8(clamped[1]), roundUnorm8(clamped[2]), roundUnorm8(clamped[3]) };
+    return @bitCast(b);
+}
+
+/// True when the target has 4-wide f32 vectors. Without them the vector round is a long
+/// scalar sequence, so `roundUnorm8` replaces it.
+const has_f32x4 = (std.simd.suggestVectorLength(f32) orelse 1) >= 4;
+
+/// `@round` of a value in [0, 255] as a u8. The difference to the truncated value is exact
+/// in this range, so the result is the same as `@round`, ties away from zero included.
+inline fn roundUnorm8(v: f32) u8 {
+    std.debug.assert(v >= 0 and v <= 255);
+    const t: u8 = @intFromFloat(v);
+    return t + @intFromBool(v - @as(f32, @floatFromInt(t)) >= 0.5);
 }
 
 /// Write a packed RGBA8 pixel (the `F32x4` color) at (x, y).
@@ -59,7 +75,7 @@ inline fn f16ToF32(bits: u16) f32 {
     return @floatCast(@as(f16, @bitCast(bits)));
 }
 inline fn unorm8(v: f32) u8 {
-    return @intFromFloat(@round(std.math.clamp(v, 0.0, 1.0) * 255.0));
+    return roundUnorm8(std.math.clamp(v, 0.0, 1.0) * 255.0);
 }
 
 /// Pack `color` (RGBA, each lane a shader value) into one pixel at byte offset `off`
@@ -118,28 +134,28 @@ pub fn packPixel(pixels: []u8, off: usize, fmt: hal.Format, color: F32x4) void {
 pub fn unpackPixel(pixels: []const u8, off: usize, fmt: hal.Format) F32x4 {
     return switch (fmt) {
         .rgba8_unorm => F32x4{
-            @as(f32, @floatFromInt(pixels[off + 0])) / 255.0,
-            @as(f32, @floatFromInt(pixels[off + 1])) / 255.0,
-            @as(f32, @floatFromInt(pixels[off + 2])) / 255.0,
-            @as(f32, @floatFromInt(pixels[off + 3])) / 255.0,
+            sampler.unorm8_to_f32[pixels[off + 0]],
+            sampler.unorm8_to_f32[pixels[off + 1]],
+            sampler.unorm8_to_f32[pixels[off + 2]],
+            sampler.unorm8_to_f32[pixels[off + 3]],
         },
         .bgra8_unorm => F32x4{
-            @as(f32, @floatFromInt(pixels[off + 2])) / 255.0,
-            @as(f32, @floatFromInt(pixels[off + 1])) / 255.0,
-            @as(f32, @floatFromInt(pixels[off + 0])) / 255.0,
-            @as(f32, @floatFromInt(pixels[off + 3])) / 255.0,
+            sampler.unorm8_to_f32[pixels[off + 2]],
+            sampler.unorm8_to_f32[pixels[off + 1]],
+            sampler.unorm8_to_f32[pixels[off + 0]],
+            sampler.unorm8_to_f32[pixels[off + 3]],
         },
         // sRGB target read back (for blending / MSAA resolve): decode to LINEAR (alpha linear).
         .rgba8_srgb => F32x4{
             srgb.toLinear(pixels[off + 0]),
             srgb.toLinear(pixels[off + 1]),
             srgb.toLinear(pixels[off + 2]),
-            @as(f32, @floatFromInt(pixels[off + 3])) / 255.0,
+            sampler.unorm8_to_f32[pixels[off + 3]],
         },
-        .r8_unorm => F32x4{ @as(f32, @floatFromInt(pixels[off])) / 255.0, 0, 0, 1 },
+        .r8_unorm => F32x4{ sampler.unorm8_to_f32[pixels[off]], 0, 0, 1 },
         .r8g8_unorm => F32x4{
-            @as(f32, @floatFromInt(pixels[off + 0])) / 255.0,
-            @as(f32, @floatFromInt(pixels[off + 1])) / 255.0,
+            sampler.unorm8_to_f32[pixels[off + 0]],
+            sampler.unorm8_to_f32[pixels[off + 1]],
             0,
             1,
         },
@@ -514,6 +530,33 @@ inline fn blendSrc(pixels: []const u8, off: usize, fmt: hal.Format, b: hal.Blend
     if (!b.enable) return src;
     const dst = unpackPixel(pixels, off, fmt);
     return applyBlend(b, src, dst);
+}
+
+/// Source over destination with straight alpha: color src*a + dst*(1-a), alpha
+/// src.a + dst.a*(1-a). The constant color has no effect on this state.
+fn isOverBlend(b: hal.BlendState) bool {
+    return b.enable and b.color_op == .add and b.alpha_op == .add and
+        b.src_color == .src_alpha and b.dst_color == .one_minus_src_alpha and
+        b.src_alpha == .one and b.dst_alpha == .one_minus_src_alpha;
+}
+
+/// `applyBlend` for an `isOverBlend` state and an rgba8_unorm pixel, then the pack, with the
+/// same float operations in the same order. Alpha 0 with a finite color keeps the pixel, and
+/// alpha 1 does not need the pixel, because 0 * x and x + 0 are exact there.
+inline fn blendOverRgba8(px: *[4]u8, src: F32x4) void {
+    const sa = src[3];
+    if (sa == 1) {
+        px.* = @bitCast(packRgba(.{ src[0] + 0.0, src[1] + 0.0, src[2] + 0.0, 1.0 }));
+        return;
+    }
+    const max = std.math.floatMax(f32);
+    if (sa == 0 and @abs(src[0]) <= max and @abs(src[1]) <= max and @abs(src[2]) <= max) return;
+    const ia = 1.0 - sa;
+    const d0 = sampler.unorm8_to_f32[px[0]];
+    const d1 = sampler.unorm8_to_f32[px[1]];
+    const d2 = sampler.unorm8_to_f32[px[2]];
+    const d3 = sampler.unorm8_to_f32[px[3]];
+    px.* = @bitCast(packRgba(.{ sa * src[0] + ia * d0, sa * src[1] + ia * d1, sa * src[2] + ia * d2, src[3] + ia * d3 }));
 }
 
 /// Apply a depth comparison: does a fragment at `frag` pass against the stored `stored`?
@@ -960,6 +1003,16 @@ pub fn rasterShadedFmt(
         }
         const dz = if (depth != null) [3]f32{ vouts_screen_z(depth, 0), vouts_screen_z(depth, 1), vouts_screen_z(depth, 2) } else [3]f32{ 0, 0, 0 };
 
+        // Per-triangle fragment state. The shader reads only fs_in[0..nvar), and the
+        // rasterizer reads color[0..4] plus the MRT and depth slots when they are in use.
+        var fs_in: [spirv_jit.GfxOut.vertex_len]f32 = @splat(0);
+        var color: [spirv_jit.GfxOut.fragment_len]f32 = @splat(0);
+        const reset_all_outputs = extra_targets.len > 0 or prog.fs_writes_frag_depth;
+        const fs_call = spirv_jit.gfxCall(prog.fs_inputs, fs_total_bufs);
+        const fs_ptrs = spirv_jit.gfxBufferPtrs(fs_bufs[0..fs_total_bufs]);
+        const over_rgba8 = fmt == .rgba8_unorm and isOverBlend(blend) and
+            blend.write_mask[0] and blend.write_mask[1] and blend.write_mask[2] and blend.write_mask[3];
+
         var y: u32 = miny;
         while (y <= maxy) : (y += 1) {
             // Edge values at the first pixel center of this row (minx + 0.5, y + 0.5).
@@ -1027,38 +1080,38 @@ pub fn rasterShadedFmt(
                 }
                 if (depth_failed) continue;
 
-                // Interpolate the FS varyings (vectorized barycentric blend per input).
-                // The FS reads exactly `prog.fs_inputs` scalars, and nvar == fs_inputs here
-                // (fs_inputs <= 8 by the runGraphics ABI cap, well under the 32 varying cap),
-                // so every read slot [0..nvar) is filled here. No zero-init is needed (the
-                // per-fragment 144-byte memset the profile flagged as `memcpy` is removed).
+                // Interpolate the FS varyings, perspective correct. The FS reads exactly
+                // `prog.fs_inputs` scalars and nvar == fs_inputs here, so every read slot
+                // [0..nvar) is filled.
                 const bb0: F32x4 = @splat(b0);
                 const bb1: F32x4 = @splat(b1);
                 const bb2: F32x4 = @splat(b2);
-                var fs_in: [spirv_jit.GfxOut.vertex_len]f32 = undefined;
+                const rpw = 1.0 / (b0 * iw[0] + b1 * iw[1] + b2 * iw[2]);
+                const rpw4: F32x4 = @splat(rpw);
                 var k: usize = 0;
                 while (k + 4 <= nvar) : (k += 4) {
                     const c0: F32x4 = vy0[k..][0..4].*;
                     const c1: F32x4 = vy1[k..][0..4].*;
                     const c2: F32x4 = vy2[k..][0..4].*;
-                    fs_in[k..][0..4].* = bb0 * c0 + bb1 * c1 + bb2 * c2;
+                    fs_in[k..][0..4].* = (bb0 * c0 + bb1 * c1 + bb2 * c2) * rpw4;
                 }
                 while (k < nvar) : (k += 1) {
-                    fs_in[k] = b0 * vy0[k] + b1 * vy1[k] + b2 * vy2[k];
+                    fs_in[k] = (b0 * vy0[k] + b1 * vy1[k] + b2 * vy2[k]) * rpw;
                 }
-                const rpw = 1.0 / (b0 * iw[0] + b1 * iw[1] + b2 * iw[2]);
-                var kp: usize = 0;
-                while (kp < nvar) : (kp += 1) fs_in[kp] *= rpw;
                 // Defensive: if the FS somehow reads beyond nvar (fs_inputs > nvar, only
                 // possible if a future cap changes), zero the tail so it never reads garbage.
                 while (k < prog.fs_inputs and k < fs_in.len) : (k += 1) fs_in[k] = 0;
                 if (has_frag_builtin) fillFragBuiltins(&fs_in, prog.fs_input_slots[0..], nvar, @floatFromInt(x), @floatFromInt(y), pass_z, if (sign > 0) 1.0 else 0.0);
 
-                var color: [spirv_jit.GfxOut.fragment_len]f32 = @splat(0); // MRT colors + gl_FragDepth
+                if (reset_all_outputs) color = @splat(0) else color[0..4].* = .{ 0, 0, 0, 0 };
                 color[3] = 1; // target-0 default alpha
                 spirv_jit.discardReset();
                 if (prog.fs_entry) |fe| {
-                    spirv_jit.runGraphicsAt(fe, prog.fs_inputs, fs_total_bufs, &fs_in, fs_bufs[0..fs_total_bufs], &color) catch return;
+                    if (fs_call) |call| {
+                        call(fe, &fs_in, &fs_ptrs, &color);
+                    } else {
+                        spirv_jit.runGraphicsAt(fe, prog.fs_inputs, fs_total_bufs, &fs_in, fs_bufs[0..fs_total_bufs], &color) catch return;
+                    }
                 } else {
                     spirv_jit.runGraphics(&prog.fs, prog.fs_inputs, fs_total_bufs, &fs_in, fs_bufs[0..fs_total_bufs], &color) catch return;
                 }
@@ -1078,9 +1131,14 @@ pub fn rasterShadedFmt(
                 }
                 // A discarded fragment (OpKill) writes neither color nor depth.
                 if (!spirv_jit.discarded() and !late_fail) {
-                    const cvec: F32x4 = color[0..4].*;
+                    const cvec = F32x4{ color[0], color[1], color[2], color[3] };
                     const px_index = @as(usize, y) * width + x;
-                    packMasked(pixels, px_index * bpp, fmt, blendSrc(pixels, px_index * bpp, fmt, blend, cvec), blend.write_mask);
+                    if (over_rgba8) {
+                        samples_written +%= 1;
+                        blendOverRgba8(pixels[px_index * 4 ..][0..4], cvec);
+                    } else {
+                        packMasked(pixels, px_index * bpp, fmt, blendSrc(pixels, px_index * bpp, fmt, blend, cvec), blend.write_mask);
+                    }
                     if (extra_targets.len > 0) writeExtraTargets(extra_targets, px_index, &color);
                     if (depth) |d| {
                         if (d.state.test_enable and d.state.write_enable) {
@@ -1891,6 +1949,98 @@ test "rasterShadedFmt blends a translucent fragment over a pre-cleared destinati
     rasterShadedFmt(&px2, W, H, .rgba8_unorm, 1, screen, &vouts, &prog, null, null, null, &.{}, .{}, null, &.{}, .{});
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), @as(f32, @floatFromInt(px2[idx + 0])) / 255.0, 1.5 / 255.0);
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), @as(f32, @floatFromInt(px2[idx + 2])) / 255.0, 1.5 / 255.0);
+}
+
+test "unorm8 table and roundUnorm8 match division and @round" {
+    var i: u32 = 0;
+    while (i < 256) : (i += 1) {
+        const v: f32 = @floatFromInt(i);
+        try std.testing.expectEqual(@as(u32, @bitCast(v / 255.0)), @as(u32, @bitCast(sampler.unorm8_to_f32[i])));
+        // Values on both sides of each tie, and the tie.
+        const tie = v + 0.5;
+        for ([_]f32{ v, tie, std.math.nextAfter(f32, tie, 0), std.math.nextAfter(f32, tie, 256), std.math.nextAfter(f32, v, 256) }) |t| {
+            if (t > 255) continue;
+            try std.testing.expectEqual(@as(u8, @intFromFloat(@round(t))), roundUnorm8(t));
+        }
+    }
+    var t: f32 = 0;
+    while (t <= 255) : (t += 1.0 / 1024.0) try std.testing.expectEqual(@as(u8, @intFromFloat(@round(t))), roundUnorm8(t));
+}
+
+test "blendOverRgba8 matches applyBlend and packPixel" {
+    const over = hal.BlendState{ .enable = true, .src_color = .src_alpha, .dst_color = .one_minus_src_alpha, .src_alpha = .one, .dst_alpha = .one_minus_src_alpha };
+    try std.testing.expect(isOverBlend(over));
+    const inf = std.math.inf(f32);
+    const nan = std.math.nan(f32);
+    const colors = [_]f32{ 0, -0.0, 1, 0.5, 0.25, 0.999, 1e-7, -0.3, 1.7, inf, -inf, nan, 0.1 };
+    const alphas = [_]f32{ 0, -0.0, 1, 0.5, 0.002, 0.998, 1.0 / 255.0, 254.0 / 255.0, -0.5, 1.5, inf, nan, 0.3333 };
+    var d: u32 = 0;
+    while (d < 256) : (d += 1) {
+        const db: u8 = @intCast(d);
+        for (alphas) |a| for (colors, 0..) |c, ci| {
+            const src = F32x4{ c, colors[(ci + 3) % colors.len], colors[(ci + 7) % colors.len], a };
+            const dst = [4]u8{ db, 255 - db, db / 2, db ^ 0x5a };
+            var want = dst;
+            packMasked(&want, 0, .rgba8_unorm, blendSrc(&want, 0, .rgba8_unorm, over, src), over.write_mask);
+            var got = dst;
+            blendOverRgba8(&got, src);
+            try std.testing.expectEqualSlices(u8, &want, &got);
+        };
+    }
+}
+
+test "rasterShadedFmt over blend writes what applyBlend gives with partial coverage, scissor and depth" {
+    const gpa = std.testing.allocator;
+    const W: u32 = 24;
+    const H: u32 = 20;
+    const over = hal.BlendState{ .enable = true, .src_color = .src_alpha, .dst_color = .one_minus_src_alpha, .src_alpha = .one, .dst_alpha = .one_minus_src_alpha };
+    const sources = [_][4]f32{ .{ 1, 0.2, 0.7, 0.5 }, .{ 0.3, 0.6, 0.9, 0 }, .{ 0.8, 0.1, 0.4, 1 }, .{ 1.4, -0.2, 0.5, 0.75 } };
+    for (sources) |src| {
+        const fs_code = try buildFlatColorFs(gpa, src);
+        defer gpa.free(fs_code);
+        var ffunc = try spirv_jit.parseSpirv(gpa, std.mem.sliceAsBytes(fs_code));
+        defer ffunc.deinit();
+        const finfo = try spirv_jit.rewriteGraphics(&ffunc);
+        var fcompiled = try spirv_jit.jitFunction(gpa, &ffunc, "main");
+        defer fcompiled.deinit();
+        var prog = pipeline.ShaderProgram{ .vs = fcompiled, .fs = fcompiled, .vs_inputs = 0, .fs_inputs = finfo.input_count, .vs_buffers = 0, .fs_buffers = 0 };
+        prog.fs_input_slots = finfo.input_slots;
+        prog.fs_entry = spirv_jit.mainEntry(&fcompiled);
+        prog.fs_quad = null;
+        prog.fs_quad_entry = null;
+
+        const screen: [3][2]f32 = .{ .{ 0.3, 1.7 }, .{ 23.2, 4.1 }, .{ 9.6, 19.4 } };
+        var vouts: [3][GfxOut.vertex_len]f32 = @splat(@as([GfxOut.vertex_len]f32, @splat(0)));
+        const scissors = [_]?hal.ScissorRect{ null, .{ .x = 3, .y = 2, .width = 15, .height = 11 } };
+        for (scissors) |scissor| for ([_]bool{ false, true }) |use_depth| {
+            var dst: [W * H * 4]u8 = undefined;
+            for (&dst, 0..) |*b, i| b.* = @truncate(i *% 37 +% i / 4);
+            var zbuf: [W * H]f32 = undefined;
+            for (&zbuf, 0..) |*z, i| z.* = if (i % 3 == 0) 0.0 else 1.0;
+            var zcopy = zbuf;
+            const ds: hal.DepthState = .{ .test_enable = true, .write_enable = false, .compare_op = .less };
+            const depth: ?DepthAttachment = if (use_depth) .{ .buffer = &zbuf, .state = ds, .screen_z = .{ 0.5, 0.5, 0.5 } } else null;
+            const depth_ref: ?DepthAttachment = if (use_depth) .{ .buffer = &zcopy, .state = ds, .screen_z = .{ 0.5, 0.5, 0.5 } } else null;
+
+            // A draw with no blend onto a marked buffer shows which pixels the draw writes.
+            var mask: [W * H * 4]u8 = @splat(0x11);
+            rasterShadedFmt(&mask, W, H, .rgba8_unorm, 1, screen, &vouts, &prog, depth_ref, null, null, &.{}, .{}, scissor, &.{}, .{});
+            var opaque_px: [4]u8 = undefined;
+            packPixel(&opaque_px, 0, .rgba8_unorm, src);
+
+            var want = dst;
+            var covered: usize = 0;
+            for (0..W * H) |p| {
+                if (std.mem.eql(u8, mask[p * 4 ..][0..4], &opaque_px) and !std.mem.eql(u8, &opaque_px, &.{ 0x11, 0x11, 0x11, 0x11 })) {
+                    covered += 1;
+                    packPixel(&want, p * 4, .rgba8_unorm, applyBlend(over, src, unpackPixel(&want, p * 4, .rgba8_unorm)));
+                }
+            }
+            try std.testing.expect(covered > 20);
+            rasterShadedFmt(&dst, W, H, .rgba8_unorm, 1, screen, &vouts, &prog, depth, null, null, &.{}, over, scissor, &.{}, .{});
+            try std.testing.expectEqualSlices(u8, &want, &dst);
+        };
+    }
 }
 
 test "rasterShadedFmt MRT writes each color output to its own target" {

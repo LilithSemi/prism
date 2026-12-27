@@ -1054,6 +1054,36 @@ pub fn runGraphicsAt(entry_ptr: *const anyopaque, n: usize, nb: usize, inputs: [
     }
 }
 
+/// A caller for one (input count, buffer count) pair of the scalar graphics entry ABI. The
+/// rasterizer gets it once per triangle with `gfxCall`, so a fragment does not dispatch on
+/// the arity again. `ptrs` comes from `gfxPtrs`.
+pub const GfxCall = *const fn (entry: *const anyopaque, inputs: [*]const f32, ptrs: *const [GfxBuffers.max]P, out: O) void;
+
+pub fn gfxCall(n: usize, nb: usize) ?GfxCall {
+    if (n > max_gfx_inputs or nb > GfxBuffers.max) return null;
+    switch (nb) {
+        inline 0...GfxBuffers.max => |NB| switch (n) {
+            inline 0...max_gfx_inputs => |N| return &GfxThunk(N, NB).call,
+            else => return null,
+        },
+        else => return null,
+    }
+}
+
+fn GfxThunk(comptime nf: usize, comptime nb: usize) type {
+    return struct {
+        fn call(entry: *const anyopaque, inputs: [*]const f32, ptrs: *const [GfxBuffers.max]P, out: O) void {
+            const Sig = GfxSig(f32, P, O, nf, nb);
+            const fnptr: *align(@alignOf(fn () callconv(.c) void)) const anyopaque = @alignCast(entry);
+            invokeGfx(Sig, nf, nb, @as(Sig, @ptrCast(fnptr)), inputs, ptrs, out);
+        }
+    };
+}
+
+pub fn gfxBufferPtrs(bufs: []const ?[*]const u8) [GfxBuffers.max]P {
+    return gfxPtrs(P, bufs);
+}
+
 /// Invoke a JITed vertex-pulling shader: `ni` leading i32 index params from `indices`
 /// (gl_VertexIndex first, then gl_InstanceIndex) in x0.., `nb` buffer pointers from `bufs`
 /// (the pulled-from UBO, binding order) next in the GPRs, the output pointer last. The VS

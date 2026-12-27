@@ -45,6 +45,13 @@ pub const TexFormat = enum(u32) {
     }
 };
 
+/// `i / 255.0` for every byte `i`, the unorm8 decode without a divide.
+pub const unorm8_to_f32: [256]f32 = blk: {
+    var t: [256]f32 = undefined;
+    for (&t, 0..) |*e, i| e.* = @as(f32, @floatFromInt(i)) / 255.0;
+    break :blk t;
+};
+
 /// The maximum mip levels a TexDesc tracks (a 2D texture's chain down to 1x1: 16 covers
 /// up to 32768 px). The base level is index 0.
 pub const MAX_MIP_LEVELS = 16;
@@ -248,6 +255,7 @@ fn wrap(coord: i64, dim: u32, mode: AddressMode) u32 {
             return @intCast(coord);
         },
         .repeat => {
+            if (coord >= 0 and coord < d) return @intCast(coord);
             // Euclidean modulo so negative coordinates wrap correctly.
             var m = @mod(coord, d);
             if (m < 0) m += d;
@@ -275,13 +283,13 @@ fn texel(desc: *const TexDesc, level: u32, lw: u32, x: u32, y: u32, out: *[4]f32
     const p = desc.pixels;
     switch (desc.format) {
         .rgba8_unorm => inline for (0..4) |c| {
-            out[c] = @as(f32, @floatFromInt(p[off + c])) / 255.0;
+            out[c] = unorm8_to_f32[p[off + c]];
         },
         .rgba8_srgb => {
             out[0] = srgb.toLinear(p[off + 0]);
             out[1] = srgb.toLinear(p[off + 1]);
             out[2] = srgb.toLinear(p[off + 2]);
-            out[3] = @as(f32, @floatFromInt(p[off + 3])) / 255.0; // alpha is linear
+            out[3] = unorm8_to_f32[p[off + 3]]; // alpha is linear
         },
         .rgba16_float => inline for (0..4) |c| {
             const bits = @as(u16, p[off + c * 2]) | (@as(u16, p[off + c * 2 + 1]) << 8);
