@@ -363,8 +363,56 @@ pub fn applySwizzle(desc: *const TexDesc, out: *[4]f32) void {
 /// `req_lod` is the explicit LOD (textureLod), or `IMPLICIT_LOD_SENTINEL` for an implicit
 /// sample (texture()), which uses `desc.implicit_lod` instead. Both add `desc.lod` as a bias.
 pub fn sampleTexture(desc: *const TexDesc, u: f32, v: f32, req_lod: f32, out: *[4]f32) callconv(.c) void {
+    if (sampleLinearRgba8(desc, u, v, req_lod, out)) return;
     sampleTexture2DImpl(desc, u, v, req_lod, out);
     applySwizzle(desc, out);
+}
+
+/// `sampleTexture2DImpl` and `applySwizzle` for a single level rgba8_unorm texture that the
+/// linear filter samples. It filters only the channels the swizzle reads, with the same
+/// operations as `sampleLevel`. Returns false for every other texture.
+fn sampleLinearRgba8(desc: *const TexDesc, u: f32, v: f32, req_lod: f32, out: *[4]f32) bool {
+    if (desc.format != .rgba8_unorm or desc.levels != 1 or desc.width == 0 or desc.height == 0) return false;
+    const implicit = req_lod <= IMPLICIT_LOD_SENTINEL_THRESHOLD;
+    const base_lod = if (implicit) desc.implicit_lod else req_lod;
+    const eff_lod = std.math.clamp(base_lod + desc.lod, desc.tex_min_lod, desc.tex_max_lod);
+    const filter: Filter = if (eff_lod > 0.0) desc.min_filter else desc.filter;
+    if (filter != .linear) return false;
+
+    const lw = desc.width;
+    const lh = desc.height;
+    const cx = cell(u * @as(f32, @floatFromInt(lw)) - 0.5);
+    const cy = cell(v * @as(f32, @floatFromInt(lh)) - 0.5);
+    const fx = cx.frac;
+    const fy = cy.frac;
+    const xa: usize = wrap(cx.index, lw, desc.address_u);
+    const xb: usize = wrap(cx.index + 1, lw, desc.address_u);
+    const ya: usize = wrap(cy.index, lh, desc.address_v);
+    const yb: usize = wrap(cy.index + 1, lh, desc.address_v);
+    const row: usize = @as(usize, lw) * 4;
+    const p = desc.pixels + desc.level_off[0];
+    const r0 = p + ya * row;
+    const r1 = p + yb * row;
+
+    var val: [4]f32 = @splat(0);
+    inline for (0..4) |c| {
+        const used = desc.swizzle[0] == c or desc.swizzle[1] == c or desc.swizzle[2] == c or desc.swizzle[3] == c;
+        if (used) {
+            const t00 = unorm8_to_f32[r0[xa * 4 + c]];
+            const t10 = unorm8_to_f32[r0[xb * 4 + c]];
+            const t01 = unorm8_to_f32[r1[xa * 4 + c]];
+            const t11 = unorm8_to_f32[r1[xb * 4 + c]];
+            const top = t00 * (1 - fx) + t10 * fx;
+            const bot = t01 * (1 - fx) + t11 * fx;
+            val[c] = top * (1 - fy) + bot * fy;
+        }
+    }
+    inline for (0..4) |c| out[c] = switch (desc.swizzle[c]) {
+        0, 1, 2, 3 => val[desc.swizzle[c]],
+        4 => 0.0,
+        else => 1.0,
+    };
+    return true;
 }
 fn sampleTexture2DImpl(desc: *const TexDesc, u: f32, v: f32, req_lod: f32, out: *[4]f32) void {
     if (desc.width == 0 or desc.height == 0) {
@@ -722,6 +770,30 @@ pub fn mathFn(op: i32, a: f32, b: f32) callconv(.c) f32 {
         .cos => @cos(a),
         _ => 0,
     };
+}
+
+test "sampleLinearRgba8 gives the same bits as the general sampler" {
+    var px: [7 * 5 * 4]u8 = undefined;
+    for (&px, 0..) |*b, i| b.* = @truncate(i *% 53 +% (i >> 3));
+    const inf = std.math.inf(f32);
+    const coords = [_]f32{ 0, 0.5, 1, 0.13, 0.071, 0.9999, -0.3, 1.7, -2.6, 1e-7, 1e9, -inf, inf, std.math.nan(f32) };
+    const swizzles = [_][4]u8{ .{ 0, 1, 2, 3 }, .{ 5, 5, 5, 0 }, .{ 3, 2, 1, 0 }, .{ 4, 1, 5, 2 } };
+    const modes = [_]AddressMode{ .repeat, .clamp_to_edge, .mirrored_repeat };
+    const lods = [_]f32{ IMPLICIT_LOD_SENTINEL, 0, 1.5, -2 };
+    var taken: usize = 0;
+    for (swizzles) |sw| for (modes) |mu| for (modes) |mv| for (lods) |lod| for ([_]Filter{ .linear, .nearest }) |min_f| {
+        const desc: TexDesc = .{ .pixels = &px, .width = 7, .height = 5, .pitch = 28, .filter = .linear, .min_filter = min_f, .address_u = mu, .address_v = mv, .swizzle = sw, .implicit_lod = 0.7 };
+        for (coords) |u| for (coords) |v| {
+            var want: [4]f32 = undefined;
+            sampleTexture2DImpl(&desc, u, v, lod, &want);
+            applySwizzle(&desc, &want);
+            var got: [4]f32 = undefined;
+            if (!sampleLinearRgba8(&desc, u, v, lod, &got)) continue;
+            taken += 1;
+            for (want, got) |w, g| try std.testing.expectEqual(@as(u32, @bitCast(w)), @as(u32, @bitCast(g)));
+        };
+    };
+    try std.testing.expect(taken > 1000);
 }
 
 test "mathFn computes the transcendentals the JIT dispatches" {
