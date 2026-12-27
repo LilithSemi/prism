@@ -1133,7 +1133,10 @@ pub fn rasterShadedFmt(
                 }
                 // A discarded fragment (OpKill) writes neither color nor depth.
                 if (!(can_discard and spirv_jit.discarded()) and !late_fail) {
-                    const cvec = F32x4{ color[0], color[1], color[2], color[3] };
+                    // The shader stores each channel apart. One load per channel keeps a wide
+                    // load from waiting on store forwarding.
+                    const out: *volatile [4]f32 = color[0..4];
+                    const cvec = F32x4{ out[0], out[1], out[2], out[3] };
                     const px_index = @as(usize, y) * width + x;
                     if (over_rgba8) {
                         samples_written +%= 1;

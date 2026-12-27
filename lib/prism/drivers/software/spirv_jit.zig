@@ -1056,7 +1056,7 @@ pub fn runGraphicsAt(entry_ptr: *const anyopaque, n: usize, nb: usize, inputs: [
 
 /// A caller for one (input count, buffer count) pair of the scalar graphics entry ABI. The
 /// rasterizer gets it once per triangle with `gfxCall`, so a fragment does not dispatch on
-/// the arity again. `ptrs` comes from `gfxPtrs`.
+/// the arity again. `ptrs` comes from `gfxBufferPtrs`.
 pub const GfxCall = *const fn (entry: *const anyopaque, inputs: [*]const f32, ptrs: *const [GfxBuffers.max]P, out: O) void;
 
 pub fn gfxCall(n: usize, nb: usize) ?GfxCall {
@@ -1080,6 +1080,7 @@ fn GfxThunk(comptime nf: usize, comptime nb: usize) type {
     };
 }
 
+/// The buffer pointers for a `GfxCall`, with a benign address in every unused slot.
 pub fn gfxBufferPtrs(bufs: []const ?[*]const u8) [GfxBuffers.max]P {
     return gfxPtrs(P, bufs);
 }
