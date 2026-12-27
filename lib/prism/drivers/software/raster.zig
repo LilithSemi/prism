@@ -174,8 +174,47 @@ pub fn clearFmt(pixels: []u8, width: u32, height: u32, fmt: hal.Format, color: h
     const bpp = pixelBytes(fmt);
     const c = F32x4{ color.r, color.g, color.b, color.a };
     const total = @as(usize, width) * height;
+    if (bpp == 4 and total * 4 <= pixels.len) {
+        packPixel(pixels, 0, fmt, c);
+        fillPixels32(pixels[0 .. total * 4], pixels[0..4].*);
+        return;
+    }
     var i: usize = 0;
     while (i < total) : (i += 1) packPixel(pixels, i * bpp, fmt, c);
+}
+
+/// Fill `bytes` with copies of the 4-byte pixel `px`. Aligned memory gets 8-byte
+/// stores, because a byte loop costs one store per byte on cores without fast unaligned access.
+fn fillPixels32(bytes: []u8, px: [4]u8) void {
+    @setRuntimeSafety(false);
+    std.debug.assert(bytes.len % 4 == 0);
+    var p: [*]u8 = bytes.ptr;
+    var n = bytes.len / 4;
+    if (@intFromPtr(p) % 4 != 0) {
+        while (n > 0) : (n -= 1) {
+            p[0..4].* = px;
+            p += 4;
+        }
+        return;
+    }
+    const word: u32 = @bitCast(px);
+    if (@intFromPtr(p) % 8 != 0 and n > 0) {
+        @as(*u32, @ptrCast(@alignCast(p))).* = word;
+        p += 4;
+        n -= 1;
+    }
+    const wide: u64 = @bitCast([2]u32{ word, word });
+    const words: [*]u64 = @ptrCast(@alignCast(p));
+    const nw = n / 2;
+    var i: usize = 0;
+    while (i + 4 <= nw) : (i += 4) {
+        words[i] = wide;
+        words[i + 1] = wide;
+        words[i + 2] = wide;
+        words[i + 3] = wide;
+    }
+    while (i < nw) : (i += 1) words[i] = wide;
+    if (n % 2 == 1) @as(*u32, @ptrCast(@alignCast(p + nw * 8))).* = word;
 }
 
 /// Clear only the pixels inside `rect` (framebuffer pixels, top-left origin), all
@@ -195,6 +234,18 @@ pub fn clearFmtScissor(pixels: []u8, width: u32, height: u32, samples: u8, fmt: 
     const x1: u32 = @intCast(@min(@as(i64, width), sx1));
     const y1: u32 = @intCast(@min(@as(i64, height), sy1));
     if (x0 >= x1 or y0 >= y1) return;
+    if (bpp == 4 and (@as(usize, y1 - 1) * width + x1) * ns * 4 <= pixels.len) {
+        const first = (@as(usize, y0) * width + x0) * ns * 4;
+        packPixel(pixels, first, fmt, c);
+        const px = pixels[first..][0..4].*;
+        var row: u32 = y0;
+        while (row < y1) : (row += 1) {
+            const start = (@as(usize, row) * width + x0) * ns * 4;
+            const end = (@as(usize, row) * width + x1) * ns * 4;
+            fillPixels32(pixels[start..end], px);
+        }
+        return;
+    }
     var y: u32 = y0;
     while (y < y1) : (y += 1) {
         var x: u32 = x0;
@@ -248,21 +299,11 @@ pub fn resolveMsaa(dst: []u8, src: []const u8, width: u32, height: u32, fmt: hal
 
 pub fn clear(pixels: []u8, width: u32, height: u32, color: hal.Color) void {
     if (width == 0 or height == 0) return;
-    // Pack the clear color once, then fill the buffer as a u32 array. `@memset` over the
-    // aligned u32 view lets the backend emit wide vector stores (NEON) for the whole span
-    // instead of a per-pixel dword store (the profile flagged the per-frame clear).
     const packed_px = packRgba(F32x4{ color.r, color.g, color.b, color.a });
     const total = @as(usize, width) * height;
-    const byte_len = total * 4;
-    if (byte_len > pixels.len) {
-        // Defensive: undersized buffer; fall back to the bounded per-pixel store.
-        var i: usize = 0;
-        const n = pixels.len / 4;
-        while (i < n) : (i += 1) pixels[i * 4 ..][0..4].* = @bitCast(packed_px);
-        return;
-    }
-    const words: []align(1) u32 = std.mem.bytesAsSlice(u32, pixels[0..byte_len]);
-    @memset(words, @bitCast(packed_px));
+    // An undersized buffer is filled up to its last whole pixel.
+    const byte_len = @min(total * 4, pixels.len / 4 * 4);
+    fillPixels32(pixels[0..byte_len], @bitCast(packed_px));
 }
 
 fn edge(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) f32 {
@@ -1428,6 +1469,31 @@ test "clear fills every pixel" {
     try std.testing.expectEqual(@as(u8, 0), px[1]);
     try std.testing.expectEqual(@as(u8, 255), px[3]);
     try std.testing.expectEqual(@as(u8, 255), px[(3 * 4) + 0]);
+}
+
+test "wide clears match a per-pixel pack at every alignment" {
+    const color: hal.Color = .{ .r = 0.2, .g = 0.6, .b = 1.0, .a = 0.5 };
+    const c = F32x4{ color.r, color.g, color.b, color.a };
+    var buf: [4 + 13 * 7 * 4]u8 = undefined;
+    var ref: [13 * 7 * 4]u8 = undefined;
+    for ([_]hal.Format{ .rgba8_unorm, .bgra8_unorm, .rgba8_srgb, .r16g16_float, .r32_float }) |fmt| {
+        for (0..4) |shift| {
+            const px = buf[shift..][0 .. 13 * 7 * 4];
+            @memset(&buf, 0x5a);
+            clearFmt(px, 13, 7, fmt, color);
+            for (0..13 * 7) |i| packPixel(&ref, i * 4, fmt, c);
+            try std.testing.expectEqualSlices(u8, &ref, px);
+
+            @memset(&buf, 0x5a);
+            @memcpy(&ref, px);
+            const rect: hal.ScissorRect = .{ .x = 3, .y = 2, .width = 7, .height = 4 };
+            clearFmtScissor(px, 13, 7, 1, fmt, color, rect);
+            for (0..7) |y| for (0..13) |x| {
+                if (x >= 3 and x < 10 and y >= 2 and y < 6) packPixel(&ref, (y * 13 + x) * 4, fmt, c);
+            };
+            try std.testing.expectEqualSlices(u8, &ref, px);
+        }
+    }
 }
 
 test "clear and drawTriangle with zero dimensions do not crash" {
