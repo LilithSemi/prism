@@ -38,8 +38,9 @@ const has_f32x4 = (std.simd.suggestVectorLength(f32) orelse 1) >= 4;
 
 /// `@round` of a value in [0, 255] as a u8. The difference to the truncated value is exact
 /// in this range, so the result is the same as `@round`, ties away from zero included.
+/// Every caller clamps first, so the range checks are off: they cost a quarter of the pack.
 inline fn roundUnorm8(v: f32) u8 {
-    std.debug.assert(v >= 0 and v <= 255);
+    @setRuntimeSafety(false);
     const t: u8 = @intFromFloat(v);
     return t + @intFromBool(v - @as(f32, @floatFromInt(t)) >= 0.5);
 }
@@ -1010,6 +1011,7 @@ pub fn rasterShadedFmt(
         const reset_all_outputs = extra_targets.len > 0 or prog.fs_writes_frag_depth;
         const fs_call = spirv_jit.gfxCall(prog.fs_inputs, fs_total_bufs);
         const fs_ptrs = spirv_jit.gfxBufferPtrs(fs_bufs[0..fs_total_bufs]);
+        const can_discard = std.mem.indexOfScalar(spirv_jit.BufferKind, prog.fs_buffer_kinds[0..fs_total_bufs], .discard_fn) != null;
         const over_rgba8 = fmt == .rgba8_unorm and isOverBlend(blend) and
             blend.write_mask[0] and blend.write_mask[1] and blend.write_mask[2] and blend.write_mask[3];
 
@@ -1105,7 +1107,7 @@ pub fn rasterShadedFmt(
 
                 if (reset_all_outputs) color = @splat(0) else color[0..4].* = .{ 0, 0, 0, 0 };
                 color[3] = 1; // target-0 default alpha
-                spirv_jit.discardReset();
+                if (can_discard) spirv_jit.discardReset();
                 if (prog.fs_entry) |fe| {
                     if (fs_call) |call| {
                         call(fe, &fs_in, &fs_ptrs, &color);
@@ -1130,7 +1132,7 @@ pub fn rasterShadedFmt(
                     }
                 }
                 // A discarded fragment (OpKill) writes neither color nor depth.
-                if (!spirv_jit.discarded() and !late_fail) {
+                if (!(can_discard and spirv_jit.discarded()) and !late_fail) {
                     const cvec = F32x4{ color[0], color[1], color[2], color[3] };
                     const px_index = @as(usize, y) * width + x;
                     if (over_rgba8) {
@@ -2040,6 +2042,71 @@ test "rasterShadedFmt over blend writes what applyBlend gives with partial cover
             rasterShadedFmt(&dst, W, H, .rgba8_unorm, 1, screen, &vouts, &prog, depth, null, null, &.{}, over, scissor, &.{}, .{});
             try std.testing.expectEqualSlices(u8, &want, &dst);
         };
+    }
+}
+
+test "rasterShadedFmt discard writes nothing, and the next shader without discard writes" {
+    const spirv = @import("vulcan-spirv");
+    const gpa = std.testing.allocator;
+    const op = spirv.opcodes;
+    const sc = op.StorageClass;
+    // FS: o = vec4(1,0,0,1); discard;
+    var b = try spirv.binary.Builder.init(gpa, 12);
+    defer b.deinit(gpa);
+    try b.emit(gpa, op.EntryPoint, &.{ op.ExecutionModel.fragment, 7, 0, 6 });
+    try b.emit(gpa, op.Decorate, &.{ 6, op.Decoration.location, 0 });
+    try b.emit(gpa, op.TypeVoid, &.{1});
+    try b.emit(gpa, op.TypeFunction, &.{ 2, 1 });
+    try b.emit(gpa, op.TypeFloat, &.{ 3, 32 });
+    try b.emit(gpa, op.TypeVector, &.{ 4, 3, 4 });
+    try b.emit(gpa, op.TypePointer, &.{ 5, sc.output, 4 });
+    try b.emit(gpa, op.Constant, &.{ 3, 9, @bitCast(@as(f32, 1.0)) });
+    try b.emit(gpa, op.Constant, &.{ 3, 10, @bitCast(@as(f32, 0.0)) });
+    try b.emit(gpa, op.Variable, &.{ 5, 6, sc.output });
+    try b.emit(gpa, op.Function, &.{ 1, 7, 0, 2 });
+    try b.emit(gpa, op.Label, &.{8});
+    try b.emit(gpa, op.CompositeConstruct, &.{ 4, 11, 9, 10, 10, 9 });
+    try b.emit(gpa, op.Store, &.{ 6, 11 });
+    try b.emit(gpa, op.Kill, &.{});
+    try b.emit(gpa, op.FunctionEnd, &.{});
+
+    var kfunc = try spirv_jit.parseSpirv(gpa, std.mem.sliceAsBytes(b.words.items));
+    defer kfunc.deinit();
+    const kinfo = try spirv_jit.rewriteGraphics(&kfunc);
+    var kcompiled = try spirv_jit.jitFunction(gpa, &kfunc, "main");
+    defer kcompiled.deinit();
+    var kill = pipeline.ShaderProgram{ .vs = kcompiled, .fs = kcompiled, .vs_inputs = 0, .fs_inputs = kinfo.input_count, .vs_buffers = 0, .fs_buffers = kinfo.buffer_count };
+    kill.fs_input_slots = kinfo.input_slots;
+    kill.fs_buffer_kinds = kinfo.buffer_kinds;
+    kill.fs_buffer_bindings = kinfo.buffer_bindings;
+    kill.fs_entry = spirv_jit.mainEntry(&kcompiled);
+    kill.fs_quad = null;
+    kill.fs_quad_entry = null;
+
+    const fs_code = try buildFlatColorFs(gpa, .{ 0, 1, 0, 1 });
+    defer gpa.free(fs_code);
+    var ffunc = try spirv_jit.parseSpirv(gpa, std.mem.sliceAsBytes(fs_code));
+    defer ffunc.deinit();
+    const finfo = try spirv_jit.rewriteGraphics(&ffunc);
+    var fcompiled = try spirv_jit.jitFunction(gpa, &ffunc, "main");
+    defer fcompiled.deinit();
+    var flat = pipeline.ShaderProgram{ .vs = fcompiled, .fs = fcompiled, .vs_inputs = 0, .fs_inputs = finfo.input_count, .vs_buffers = 0, .fs_buffers = 0 };
+    flat.fs_input_slots = finfo.input_slots;
+    flat.fs_entry = spirv_jit.mainEntry(&fcompiled);
+    flat.fs_quad = null;
+    flat.fs_quad_entry = null;
+
+    const W: u32 = 16;
+    const H: u32 = 16;
+    const screen: [3][2]f32 = .{ .{ 0, 0 }, .{ 16, 0 }, .{ 0, 16 } };
+    var vouts: [3][GfxOut.vertex_len]f32 = @splat(@as([GfxOut.vertex_len]f32, @splat(0)));
+    const over = hal.BlendState{ .enable = true, .src_color = .src_alpha, .dst_color = .one_minus_src_alpha, .src_alpha = .one, .dst_alpha = .one_minus_src_alpha };
+    for ([_]hal.BlendState{ .{}, over }) |blend| {
+        var px: [W * H * 4]u8 = @splat(0x40);
+        rasterShadedFmt(&px, W, H, .rgba8_unorm, 1, screen, &vouts, &kill, null, null, null, &.{}, blend, null, &.{}, .{});
+        for (px) |v| try std.testing.expectEqual(@as(u8, 0x40), v);
+        rasterShadedFmt(&px, W, H, .rgba8_unorm, 1, screen, &vouts, &flat, null, null, null, &.{}, blend, null, &.{}, .{});
+        try std.testing.expectEqualSlices(u8, &.{ 0, 255, 0, 255 }, px[(2 * W + 2) * 4 ..][0..4]);
     }
 }
 
