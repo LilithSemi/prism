@@ -27,11 +27,20 @@ pub fn hostHasVector() bool {
     };
 }
 
+/// A riscv64 target without both F and D gets soft-float code, which keeps floats in integer
+/// registers as the lp64 Zig code that it calls does. Other targets always use hard floats.
+pub fn hostFloats() ir.softfloat.Floats {
+    return switch (builtin.cpu.arch) {
+        .riscv64 => if (std.Target.riscv.featureSetHasAll(builtin.cpu.features, .{ .f, .d })) .hard else .soft,
+        else => .hard,
+    };
+}
+
 /// JIT a parsed Vulcan IR function and return a live callable `native.JittedModule`.
 /// The function is exposed under `name` so the caller can look it up.
 /// The caller owns the result and must `deinit()` it.
 pub fn jitFunction(gpa: std.mem.Allocator, func: *const front.Function, name: []const u8) !native.JittedModule {
-    return native.jitModuleOptions(gpa, &.{.{ .name = name, .func = func }}, .{ .vectors = hostHasVector() });
+    return native.jitModuleOptions(gpa, &.{.{ .name = name, .func = func }}, .{ .floats = hostFloats(), .vectors = hostHasVector() });
 }
 
 // Graphics (vertex / fragment) SPIR-V JIT.
